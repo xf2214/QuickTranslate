@@ -1,224 +1,127 @@
-# QuickTranslate
+<p align="center">
+  <img src="assets/icons/QuickTranslate.png" width="80" height="80" alt="QuickTranslate app icon">
+</p>
 
-[![ci](https://github.com/xf2214/QuickTranslate/actions/workflows/ci.yml/badge.svg)](https://github.com/xf2214/QuickTranslate/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<h1 align="center">QuickTranslate</h1>
 
-> **Point at any text on your screen, press one hotkey, get the translation right there.**
->
-> No selecting. No copying. No window switching.
+<p align="center">
+  <strong>Point at text on your screen, press a shortcut, and read the translation in place.</strong><br>
+  Windows 10 / 11 x64 · Local OCR · Runs in the system tray
+</p>
 
-[中文文档](./README.md)
+<p align="center">
+  <a href="https://github.com/xf2214/QuickTranslate/releases/latest"><strong>Download for Windows x64</strong></a>
+  &nbsp;·&nbsp; <a href="#quick-start">Quick start</a>
+  &nbsp;·&nbsp; <a href="#default-shortcuts">Shortcuts</a>
+  &nbsp;·&nbsp; <a href="README.md">简体中文</a>
+</p>
 
----
+<p align="center">
+  <a href="https://github.com/xf2214/QuickTranslate/actions/workflows/ci.yml?query=branch%3Amaster"><img src="https://github.com/xf2214/QuickTranslate/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI for the master branch"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT license"></a>
+</p>
 
-## Sound familiar?
+Use it with papers, PDFs, video subtitles, images, and app interfaces. The built-in English-to-Chinese dictionary has about 500,000 entries. Dictionary and translation cache hits work offline.
 
-- 📄 Reading English papers / PDFs where the text **can't be selected or copied at all**?
-- 🎞️ English in video subtitles, app UIs, or images — forced to type it out letter by letter just to look it up?
-- 🔁 Copy → switch to a translator tab → paste → read → switch back… dozens of times a day, flow completely broken?
-- ☁️ Using online screenshot translators while worrying that **your entire screen gets uploaded to the cloud**?
+[![Looking up “through” on a webpage opens a card with pronunciation, parts of speech, and Chinese definitions](assets/screenshots/word-demo.png)](assets/screenshots/word-demo.png)
 
-QuickTranslate's answer is a single step: **point at it, press a key.**
+## Quick start
 
-![Word translation](assets/screenshots/word-demo.png)
+1. Open the [latest release](https://github.com/xf2214/QuickTranslate/releases/latest). Under **Assets**, download the ZIP whose name ends in `-win-x64.zip`.
+2. Extract the whole archive and run `QuickTranslate.App.exe`. The package includes the .NET runtime, OCR models, and an English-to-Chinese dictionary. Find the app in the system tray once it starts.
+3. Point at an English word and press **Alt + 1** to try the built-in dictionary.
 
----
+**Set up online translation.** Right-click the tray icon and open **Settings (设置) → Translation service (翻译服务)**.
 
-## Three hotkeys, every scenario covered
+- **Custom OpenAI-compatible service.** Enter the API URL, model ID, and API key. Select **Test connection (测试连接)**, then **Save settings (保存设置)**. For an unauthenticated local endpoint, turn off **Use API key authentication (使用 API Key 鉴权)**.
+- **Qwen-MT (Alibaba DashScope).** Enter your DashScope key and save.
 
-| Hotkey | Scenario | Result |
-| :----: | -------- | ------ |
-| **Alt + 1** | Look up a word | Compact card: IPA + part of speech + definition |
-| **Alt + 2** (tap) | Translate a paragraph | Auto-detects the whole block, streams the translation |
-| **Hold Alt + 2 and drag** | Translate exactly what you pick | Selection grows line by line; release to translate |
-| **Esc** | — | Cancel / close all overlays |
+Remote and authenticated services require HTTPS. [Provider setup guide](docs/ocr-models-and-custom-llm.md)
 
----
+When upgrading to v1.3 from an earlier release, re-enter the API keys saved by the previous version. [Release notes](https://github.com/xf2214/QuickTranslate/releases/tag/v1.3.0)
 
-## Feature tour
+## Default shortcuts
 
-### 🔤 Word mode — one point per unfamiliar word
+| Action | Result |
+| --- | --- |
+| <kbd>Alt</kbd> + <kbd>1</kbd> | Look up the word under the pointer and see its definition, pronunciation, and parts of speech when available |
+| Tap <kbd>Alt</kbd> + <kbd>2</kbd> | Detect and translate the paragraph under the pointer |
+| Hold <kbd>Alt</kbd> + <kbd>2</kbd> and move the pointer | Adjust the selection by line, then release the shortcut to translate |
+| <kbd>Esc</kbd> | Cancel the current action or dismiss the popup |
 
-Hover over a word and press **Alt + 1**: local OCR recognizes it and a compact card pops up with IPA, part of speech, Chinese definition, and a copy button. Local-dictionary hits show a green "词典" (dictionary) badge — **zero network, millisecond latency** — so your reading rhythm is never broken.
+Rebind shortcuts in **Settings → Global hotkeys (全局热键)**. Enable **Drag selection (滑动选区)** to switch block mode to a free-form rectangle. Hold the shortcut, move the pointer to draw the box, then release the shortcut to translate.
 
-![Word mode: looking up "Transformer" in a paper](assets/screenshots/word-paper-demo.png)
+## Paragraph translation
 
-### 📑 Block mode — whole paragraphs, streamed
+The popup displays the translation near the source text. Copy the result or expand the recognized text for comparison. With streaming enabled on a compatible OpenAI-style endpoint, the translation appears as it arrives.
 
-Place the cursor inside a paragraph and tap **Alt + 2**: the app automatically "grows" the full block and frames it, then shows a translation card below. While the online model is working, a compact "Translating…" indicator appears, followed by **streamed output**:
+[![An English paragraph on a webpage is highlighted beside a popup containing the Chinese translation](assets/screenshots/settings-general.png)](assets/screenshots/settings-general.png)
 
-![Translating: streaming indicator](assets/screenshots/loading-demo.png)
+<sub>Screenshots show the workflow. Popup appearance varies by release.</sub>
 
-Once done, the card shows the **translation on top and the OCR source text below** for side-by-side checking, with one-click copy and click-outside-to-dismiss. The popup never steals focus:
+## Local recognition and privacy
 
-![Block translation result](assets/screenshots/block-mode-demo.png)
+- **Local OCR.** PP-OCRv6 Small recognizes text near the pointer on demand. DirectML acceleration is optional and falls back to the CPU when unavailable.
+- **Network only when needed.** Dictionary and cache hits skip the translation request. Online services receive the text to translate and any required textual context. Screenshots are processed in local memory.
+- **Protected keys.** Windows DPAPI encrypts API keys, which are scoped to the service and API URL. Default logs record diagnostics such as timings, lengths, and error codes.
 
-### ✋ Drag-select mode — when auto-detection guesses wrong
+## Development and documentation
 
-If the automatic paragraph detection picks the wrong range, **hold Alt + 2 and drag downward**: the dashed selection expands line by line in real time — you choose exactly which lines to include, and releasing the mouse starts the translation. Drag past the initial capture area and the OCR region expands automatically, so long paragraphs translate in one go.
+- [Project specification and acceptance criteria](QuickTranslate_Agent_Project_Spec_v0.1.md)
+- [OCR models and custom translation providers](docs/ocr-models-and-custom-llm.md)
+- [Real CPU OCR performance report](docs/benchmark-results/2026-11-28-execution-performance.md) · [All benchmarks](docs/benchmark-results/)
+- [OCR optimization notes](docs/optimization-2026-10-26.md) · [Drag-selection design](docs/superpowers/specs/2026-08-27-block-drag-design.md) · [Multi-monitor and high-DPI test guide](docs/per-monitor-dpi-test-guide.md)
+- [Report an issue](https://github.com/xf2214/QuickTranslate/issues)
 
-### ⚙️ Settings — configure once, works forever
+<details>
+<summary>Build from source, architecture, and tests</summary>
 
-Open Settings from the tray menu. The top status bar shows **live OCR engine availability, hotkey registration state, and the app version**:
+### Build from source
 
-![Settings: translation service](assets/screenshots/settings-engine.png)
-
-- **Translation service**: any OpenAI-compatible endpoint (DeepSeek / Zhipu / Moonshot / local Ollama…). Set the API URL and model, then choose API-key authentication, streaming, and temperature support, with a one-click "Test connection" probe; the key is **DPAPI-encrypted and never written to disk in plaintext**
-- **Translation & display**: target language, three quality tiers (**Fast / Balanced / Best**), popup style (detailed / compact)
-
-![Settings: options & performance](assets/screenshots/settings-general.png)
-
-- **Options**: launch at startup, read-aloud, click-outside-to-dismiss, debug logging
-- **Performance**: **iGPU acceleration (AMD/Intel DirectML)** — OCR can run on the GPU for extra speed, with automatic CPU fallback, no manual switching needed
-- **Global hotkeys**: press "Record" and tap a new key combo to rebind; live availability status shown
-
----
-
-## Why QuickTranslate?
-
-| | |
-|:-:|---|
-| ⚡ **Fast** | Local dictionary and cache hits skip network requests; see the scoped benchmarks below |
-| 🧠 **Local OCR** | Full PP-OCRv6 pipeline runs on your machine — works offline |
-| 🔒 **Real privacy** | Screenshots live only in memory and are destroyed after use; only recognized text is uploaded; keys encrypted with Windows DPAPI |
-| 🧩 **Model freedom** | Not locked to any vendor — swap OpenAI-compatible endpoints at will |
-| 🪶 **Lightweight** | Tray-resident, no main window; recognition runs on demand and memory depends on the OCR model |
-| 🖥️ **HiDPI-ready** | PerMonitorV2 awareness; pixel-accurate across multi-monitor 125/150/200% scaling |
-
----
-
-## Getting started
-
-### Option 1: Download and run
-
-Grab the latest `win-x64` zip from [Releases](https://github.com/xf2214/QuickTranslate/releases), extract, and run `QuickTranslate.App.exe` — models and dictionary bundled, no .NET install required.
-
-### Option 2: Build from source
+Use Windows 10 / 11 x64 and the .NET 10 SDK. From the repository root, run the following commands.
 
 ```powershell
-# Requires Windows 10/11 x64 + .NET 10 SDK
 .\scripts\download-v6-final.ps1
 dotnet build QuickTranslate.sln
 dotnet run --project src/QuickTranslate.App
 ```
 
-### First run: configure your engine
-
-Tray icon → **Settings** → Translation engine card → enter your OpenAI-compatible endpoint (Base URL / Model / API Key) → Save. Done — start pointing at text.
-
-<details>
-<summary><b>🛠️ Technical details (click to expand): how it works / tech stack / project layout</b></summary>
+The downloader verifies the files against the [model manifest](assets/models/version.json). If models are missing, restore them from the release ZIP or run the download script, then restart the app.
 
 ### How it works
 
 ```text
-Hotkey (Alt+1 / Alt+2 tap / hold-and-drag)
-   → Coordinators (Word / Block InteractionCoordinator)
-   → Cursor-centered screenshot (physical pixels, in-memory GDI BitBlt, never persisted)
-   → PP-OCRv6 ONNX recognition on-device (det → cls → rec → CTC decode)
-   → Word hit-test / paragraph growth / drag-line filtering
-   → Unfocused selection overlay (WS_EX_NOACTIVATE)
-   → Translation routing (L1 in-memory LRU → ECDICT local dict → L2 SQLite → online provider)
-   → Popup (auto-positioned + size-adaptive + SSE streaming + optional TTS)
+Global shortcut → Read available selected text or capture the screen region for local OCR
+                → Locate word or paragraph → Local dictionary / cache / online provider → Popup
 ```
-
-### Tech stack
-
-| Layer | Technology |
-|-------|-----------|
-| Language / runtime | C# / .NET 10 (`net10.0-windows`) |
-| UI | WPF + Win32 P/Invoke (unfocused popups, global hotkeys, hold detection) |
-| OCR | PP-OCRv6 + ONNX Runtime (session kept warm; optional DirectML iGPU acceleration with CPU fallback) |
-| Cache | In-memory LRU (1000 entries) + SQLite L2 (SHA-256 indexed, WAL) |
-| Dictionary | ECDICT-lite (user overlay → 500,000 packed entries; membership-only checks for OCR) |
-| Translation | `ITranslationProvider` abstraction: custom OpenAI SSE streaming / Qwen-MT |
-| Key storage | Windows DPAPI CurrentUser + entropy.dat |
-| Logging | Serilog leveled filtering (source text excluded by default) |
-| Tests | xUnit; GitHub Actions CI (Windows application tests plus Linux core tests; real OCR models are verified separately) |
-
-### Solution layout
 
 | Project | Responsibility |
-|---------|---------------|
-| `src/QuickTranslate.Core` | Domain abstractions, physical/DIP geometry strong types, AppSettings |
-| `src/QuickTranslate.Platform` | Win32 interop: screenshots, hotkeys, PerMonitor DPI, window styles |
-| `src/QuickTranslate.Infrastructure` | OCR engine, translation providers, dictionary/cache, model downloader, DPAPI store |
-| `src/QuickTranslate.App` | WPF UI, coordinators, popup positioning & size estimation |
-| `src/QuickTranslate.TextToSpeech` | Windows SAPI text-to-speech |
-| `benchmarks/` `tests/` | Performance benchmarks / xUnit unit & integration tests |
+| --- | --- |
+| [App](src/QuickTranslate.App/) | WPF windows, tray icon, interaction coordination, and popup layout |
+| [Core](src/QuickTranslate.Core/) | Domain abstractions, coordinates, OCR segmentation, and settings models |
+| [Infrastructure](src/QuickTranslate.Infrastructure/) | ONNX Runtime OCR, translation providers, ECDICT, in-memory LRU and SQLite caching, and DPAPI storage |
+| [Platform](src/QuickTranslate.Platform/) | Win32 screen capture, global hotkeys, per-monitor DPI handling, and window styles |
+| [TextToSpeech](src/QuickTranslate.TextToSpeech/) | Windows SAPI text-to-speech |
+| [benchmarks](benchmarks/) · [tests](tests/) | Performance benchmarks and xUnit regression tests |
 
-### Performance baseline
-
-The table below is a historical **Mock OCR + offline translation** baseline. It does not measure memory with real ONNX models or end-to-end OCR latency.
-See the [2026-10-26 hot-path measurements](docs/benchmark-results/2026-10-26-hot-paths.md) for dictionary loading, membership queries, and CTC decoding.
-
-| Metric | P50 | P95 |
-|--------|----:|----:|
-| Idle working set | ~24.8 MB | ~25.2 MB |
-| Idle CPU | 0.00% | 0.10% |
-| Keypress → overlay | ~110 ms | ~110 ms |
-| Cache read/write | ~141 µs / ~113 µs | ~277 µs / ~138 µs |
-
-### Privacy & security
-
-- Screenshots exist only in memory and are released immediately after OCR — **never written to disk by default**
-- Only the **recognized text** reaches the cloud — **screen images are never uploaded**
-- API keys are encrypted with DPAPI CurrentUser and bound to the provider and API endpoint. Remote and authenticated endpoints require HTTPS. After updating, enter each key saved by an older version again in Settings.
-- Logs capture timing, lengths, and error codes only — no content by default
-
-### Model assets
-
-The default is **PP-OCRv6 Small**. `assets/models/version.json` pins the sources and SHA-256 hashes for the detector, recognizer, and character dictionary. The downloader reuses files with matching hashes and installs the verified set together. The orientation classifier is optional. If models are missing, restore them from the release package or download them, then restart the app.
-
-From a source checkout:
+### Tests and benchmarks
 
 ```powershell
-.\scripts\download-v6-final.ps1
-```
-
-### Running tests (Windows)
-
-CI does not download the large ONNX assets. Run tests that do not require real models with:
-
-```powershell
+# Windows CI runs tests that need no external OCR models
 dotnet test QuickTranslate.sln -c Release --filter "FullyQualifiedName!~RealOcrRecognitionTests&Category!=Model"
-```
-
-The WPF-free core suite also runs on Linux and Windows, linking the existing tests to the production projects:
-
-```sh
+# The WPF-free engine suite also runs on Linux
 dotnet test tests/QuickTranslate.Engine.Tests/QuickTranslate.Engine.Tests.csproj -c Release -p:EnableWindowsTargeting=true
-```
-
-After downloading models, run integrity and recognition tests separately from the repository root. Clear the model-isolation variable so the engine can find development assets:
-
-```powershell
+# After downloading models, run integrity and real recognition tests separately
 Remove-Item Env:QUICKTRANSLATE_DISABLE_DEV_MODEL_PATHS -ErrorAction SilentlyContinue
 dotnet test QuickTranslate.sln -c Release --filter "Category=Model|FullyQualifiedName~RealOcrRecognitionTests"
+# Measure preview and final selection latency with local models
+dotnet run --project benchmarks/QuickTranslate.Benchmarks -c Release -p:Platform=x64 -- fast
 ```
 
-Run a quick preview and selection latency benchmark with the local models:
-
-```powershell
-dotnet run --project benchmarks/QuickTranslate.Benchmarks -c Release -- fast
-```
-
-The report gives P50, P95, and the number of successful attempts for the preview, final word selection, and final block selection. The benchmark uses synthetic screen images and real OCR. OS hotkey delivery, WPF rendering, and cloud requests are outside the measured interval. Runs with no successful samples show `N/A`.
+The selection benchmark uses synthetic images and real OCR. Timing stops at the selection callback. See the [method and raw measurements](docs/benchmark-results/2026-11-28-execution-performance.md).
 
 </details>
 
----
+## License
 
-## Documentation
-
-- [QuickTranslate_Agent_Project_Spec_v0.1.md](QuickTranslate_Agent_Project_Spec_v0.1.md) — PRD + system design + interface contracts
-- [docs/ocr-models-and-custom-llm.md](docs/ocr-models-and-custom-llm.md) — OCR model provenance & custom LLM integration
-- [docs/optimization-2026-10-26.md](docs/optimization-2026-10-26.md) — OCR alternatives, optimization decisions, and validation limits
-- [docs/superpowers/specs/2026-08-27-block-drag-design.md](docs/superpowers/specs/2026-08-27-block-drag-design.md) — Hold-and-drag selection design doc
-- [docs/benchmark-results/](docs/benchmark-results/) — Performance reports
-- [docs/per-monitor-dpi-test-guide.md](docs/per-monitor-dpi-test-guide.md) — High-DPI testing checklist
-
-## License & credits
-
-- Code released under the [MIT License](LICENSE)
-- Third-party notices in [LICENSES.txt](LICENSES.txt): PP-OCRv6 model weights (Apache-2.0), ONNX Runtime (MIT), ECDICT dictionary, .NET Runtime, xUnit, etc.
+The code is available under the [MIT license](LICENSE). See the [third-party notices](LICENSES.txt) for PP-OCRv6, ONNX Runtime, ECDICT, and other components.
