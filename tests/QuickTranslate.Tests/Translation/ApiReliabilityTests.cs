@@ -19,6 +19,10 @@ public class ApiReliabilityTests
     private static AppSettings Settings(string extra = "") => JsonSerializer.Deserialize<AppSettings>(
         "{\"CustomLlmBaseUrl\":\"https://example.test/v1\",\"CustomLlmModel\":\"model\"" + extra + "}")!;
 
+    private static void BindApiKey(AppSettings settings, string key)
+        => settings.SetResolvedApiKey(key, settings.TranslationProvider,
+            ChatCompletionsEndpoint.Normalize(settings.CustomLlmBaseUrl));
+
     private static CustomOpenAiTranslationProvider Provider(AppSettings settings,
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send, TimeSpan? timeout = null)
         => new(new HttpClient(new Handler(send)), Options.Create(settings),
@@ -57,6 +61,10 @@ public class ApiReliabilityTests
 
     [Theory]
     [InlineData("https://user:password@host.test/v1")]
+    [InlineData("https://host.test/v1?api_key=test-only&api-version=1")]
+    [InlineData("https://host.test/v1?X-API-Key=test-only")]
+    [InlineData("https://host.test/v1?api-version=1;%61ccess_token=test-only")]
+    [InlineData("https://host.test/v1?X-Amz-Signature=test-only")]
     [InlineData("https://host.test/v1#fragment")]
     [InlineData("ftp://host.test/v1")]
     [InlineData("")]
@@ -67,7 +75,7 @@ public class ApiReliabilityTests
     public async Task AnonymousMode_OmitsExistingGlobalKey_AndSendsConfiguredPayload()
     {
         var settings = Settings(",\"CustomLlmRequireApiKey\":false,\"CustomLlmUseStreaming\":false,\"CustomLlmSendTemperature\":false");
-        settings.ResolvedApiKey = Secret;
+        BindApiKey(settings, Secret);
         string? auth = "not called";
         string? body = null;
         var provider = Provider(settings, async (request, ct) =>
@@ -121,7 +129,7 @@ public class ApiReliabilityTests
     [InlineData(true)]
     public async Task BodyStall_MapsInternalTimeout_DespiteSuccessfulHeaders(bool sse)
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StallStream("")) };
         response.Content.Headers.ContentType = new(sse ? "text/event-stream" : "application/json");
         var provider = Provider(settings, (_, _) => Task.FromResult(response), TimeSpan.FromMilliseconds(30));
@@ -133,7 +141,7 @@ public class ApiReliabilityTests
     [Fact]
     public async Task BodyStall_ExternalCancellation_RemainsCancellation()
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StallStream("")) };
         response.Content.Headers.ContentType = new("application/json");
         var provider = Provider(settings, (_, _) => Task.FromResult(response), TimeSpan.FromSeconds(2));
@@ -146,7 +154,7 @@ public class ApiReliabilityTests
     [InlineData("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")]
     public async Task TerminalSignal_CompletesWithoutWaitingForEof(string terminal)
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var response = Sse("data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n" + terminal, true);
         response.Content.Headers.ContentType = new("text/event-stream");
         var provider = Provider(settings, (_, _) => Task.FromResult(response));
@@ -161,7 +169,7 @@ public class ApiReliabilityTests
     [InlineData("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\n")]
     public async Task IncompleteMalformedEmptyOrTruncatedStream_IsInvalidResponse(string sse)
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var provider = Provider(settings, (_, _) => Task.FromResult(Sse(sse)));
         var error = await Assert.ThrowsAsync<TranslationException>(() => Collect(provider));
         Assert.Equal(TranslationErrorCode.InvalidResponse, error.ErrorCode);
@@ -170,7 +178,7 @@ public class ApiReliabilityTests
     [Fact]
     public async Task Sse_MultilineDataAndHeartbeat_AreDecodedAsOneEvent()
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var provider = Provider(settings, (_, _) => Task.FromResult(Sse(
             ": heartbeat\r\nevent: message\r\ndata: {\"choices\":\r\ndata: [{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n")));
         Assert.Equal("你好", (await Collect(provider)).Last().FullTranslation);
@@ -182,7 +190,7 @@ public class ApiReliabilityTests
     [InlineData("{\"choices\":[{\"delta\":null}]}")]
     public async Task Sse_NonterminalChoiceWithoutDelta_RejectsPartialTranslation(string malformedFrame)
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var provider = Provider(settings, (_, _) => Task.FromResult(Sse(
             "data: {\"choices\":[{\"delta\":{\"content\":\"first \"}}]}\n\n" +
             "data: " + malformedFrame + "\n\ndata: [DONE]\n\n")));
@@ -199,7 +207,7 @@ public class ApiReliabilityTests
     [InlineData("{\"choices\":[{\"finish_reason\":\"stop\"}]}")]
     public async Task Sse_ValidEmptyDeltaRoleUsageAndTerminalFrames_PreserveTranslation(string validFrame)
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var provider = Provider(settings, (_, _) => Task.FromResult(Sse(
             "data: {\"choices\":[{\"delta\":{\"content\":\"first \"}}]}\n\n" +
             "data: " + validFrame + "\n\ndata: [DONE]\n\n")));
@@ -213,7 +221,7 @@ public class ApiReliabilityTests
     [InlineData(200, "text/event-stream")]
     public async Task ServiceEcho_IsAbsentFromEntireException(int status, string type)
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var echo = Secret + " " + Source;
         var raw = JsonSerializer.Serialize(new { error = new { message = echo } });
         if (type == "text/event-stream") raw = "data: " + raw + "\n\n";
@@ -242,7 +250,7 @@ public class ApiReliabilityTests
         var copy = JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(settings))!;
         var target = new AppSettings(); target.ApplyFrom(copy);
         Assert.False((bool)property.GetValue(target)!);
-        settings.ResolvedApiKey = Secret;
+        BindApiKey(settings, Secret);
         Assert.DoesNotContain(Secret, JsonSerializer.Serialize(settings), StringComparison.Ordinal);
     }
 
@@ -268,7 +276,7 @@ public class ApiReliabilityTests
     [Fact]
     public async Task MalformedResponse_DoesNotExposePayloadThroughInnerException()
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var provider = Provider(settings, (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         { Content = new StringContent(Secret + Source, Encoding.UTF8, "application/json") }));
         var error = await Assert.ThrowsAsync<TranslationException>(() => Collect(provider));
@@ -279,7 +287,7 @@ public class ApiReliabilityTests
     [Fact]
     public async Task ErrorResponse_IsNotRead_AndIsDisposed()
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var stream = new StallStream(Secret + Source);
         var response = new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StreamContent(stream) };
         var provider = Provider(settings, (_, _) => Task.FromResult(response));
@@ -292,7 +300,7 @@ public class ApiReliabilityTests
     [Fact]
     public async Task ConsumerStoppingAfterFirstDelta_DisposesResponseStream()
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var stream = new StallStream("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n");
         var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) };
         response.Content.Headers.ContentType = new("text/event-stream");
@@ -306,7 +314,7 @@ public class ApiReliabilityTests
     [Fact]
     public async Task OversizedSseEvent_IsRejectedAndDisposed()
     {
-        var settings = Settings(); settings.ResolvedApiKey = Secret;
+        var settings = Settings(); BindApiKey(settings, Secret);
         var stream = new StallStream("data: " + new string('x', 300_000));
         var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) };
         response.Content.Headers.ContentType = new("text/event-stream");
@@ -335,9 +343,9 @@ public class ApiReliabilityTests
     [Fact]
     public async Task ApplyFrom_RequestSnapshotNeverMixesEndpointModelCredentialsAndFlags()
     {
-        var first = Settings(); first.ResolvedApiKey = "first";
+        var first = Settings(); BindApiKey(first, "first");
         var second = Settings(",\"CustomLlmRequireApiKey\":false,\"CustomLlmUseStreaming\":false,\"CustomLlmSendTemperature\":false");
-        second.CustomLlmBaseUrl = "https://second.test/v1"; second.CustomLlmModel = "second"; second.ResolvedApiKey = "second";
+        second.CustomLlmBaseUrl = "https://second.test/v1"; second.CustomLlmModel = "second"; BindApiKey(second, "second");
         var target = new AppSettings(); target.ApplyFrom(first);
         var writer = Task.Run(() => { for (int i = 0; i < 10_000; i++) target.ApplyFrom((i & 1) == 0 ? first : second); });
         for (int i = 0; i < 10_000; i++)
@@ -347,6 +355,7 @@ public class ApiReliabilityTests
             {
                 Assert.Equal(first.CustomLlmBaseUrl, snapshot.Settings.BaseUrl);
                 Assert.Equal("model", snapshot.Settings.Model);
+                Assert.Equal(first.CaptureTranslationRequestSettings().ApiKeyScope, snapshot.ApiKeyScope);
                 Assert.True(snapshot.Settings.RequireApiKey && snapshot.Settings.UseStreaming && snapshot.Settings.SendTemperature);
             }
             else
@@ -354,6 +363,7 @@ public class ApiReliabilityTests
                 Assert.Equal("second", snapshot.ApiKey);
                 Assert.Equal(second.CustomLlmBaseUrl, snapshot.Settings.BaseUrl);
                 Assert.Equal("second", snapshot.Settings.Model);
+                Assert.Equal(second.CaptureTranslationRequestSettings().ApiKeyScope, snapshot.ApiKeyScope);
                 Assert.False(snapshot.Settings.RequireApiKey || snapshot.Settings.UseStreaming || snapshot.Settings.SendTemperature);
             }
         }

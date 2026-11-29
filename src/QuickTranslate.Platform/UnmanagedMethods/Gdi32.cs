@@ -21,7 +21,7 @@ public static partial class Gdi32
     [LibraryImport(DllName)]
     public static partial IntPtr SelectObject(IntPtr hdc, IntPtr h);
 
-    [LibraryImport(DllName)]
+    [LibraryImport(DllName, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool BitBlt(IntPtr hdc, int nXDest, int nYDest, int nWidth, int nHeight, IntPtr hdcSrc, int nXSrc, int nYSrc, uint dwRop);
 

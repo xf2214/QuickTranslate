@@ -159,10 +159,9 @@ public class ModelValidationTests
         var engine = new PaddleOcrV6Engine(settings, stubApp, logger);
         _out.WriteLine($"EngineName={engine.EngineName}");
         Assert.Equal("PP-OCRv6-ONNX", engine.EngineName);
-        Assert.True(engine.IsAvailable,
-            "engine should be available with real models present");
         using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         await engine.WarmUpAsync(cts.Token);
+        Assert.True(engine.IsAvailable, "engine should be available after preparing verified models");
         _out.WriteLine("WarmUp completed");
         foreach (var e in entries
                      .Where(x => x.Level >= Microsoft.Extensions.Logging.LogLevel.Information))

@@ -145,6 +145,71 @@ public class BlockPerformanceRegressionTests
     }
 
     [Fact]
+    public async Task EmptyBandExpansion_KeepsPriorBlockAndStopsFurtherExpansion()
+    {
+        var first = new PhysicalRect(0, 0, 1200, 720);
+        var capture = new FakeScreenCapture { CaptureAroundFunc = (_, _) => FakeScreenCapture.CreateFrame(first, Monitor) };
+        var firstBlock = Block(new PhysicalRect(400, 300, 450, 112));
+        var engine = new RecordingEngine();
+        var selector = new FakeBlockSelector
+        {
+            SelectFunc = (_, _, _) => engine.Calls == 1 ? firstBlock : EmptyBlock()
+        };
+        var coordinator = Create(engine, capture, selector: selector);
+
+        var result = await coordinator.SelectBlockWithRetryAsync(new PhysicalPoint(600, 300), Monitor, 96, 96, CancellationToken.None);
+
+        Assert.Equal(1, result.captures);
+        Assert.Equal(2, engine.Calls);
+        Assert.Same(firstBlock, result.block);
+        Assert.Equal(first, result.ocr.CaptureRegion);
+    }
+
+    [Fact]
+    public async Task EmptyRecapture_KeepsPriorOcrAndBlockTogether()
+    {
+        var first = new PhysicalRect(200, 0, 1200, 720);
+        var larger = new PhysicalRect(0, 0, 1680, 1008);
+        var capture = new FakeScreenCapture();
+        capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(first, Monitor));
+        capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(larger, Monitor));
+        var firstBlock = Block(new PhysicalRect(205, 280, 800, 30));
+        var selector = new FakeBlockSelector
+        {
+            SelectFunc = (layout, _, _) => layout.CaptureRegion == first ? firstBlock : EmptyBlock()
+        };
+        var engine = new RecordingEngine();
+        var coordinator = Create(engine, capture, selector: selector);
+
+        var result = await coordinator.SelectBlockWithRetryAsync(new PhysicalPoint(800, 295), Monitor, 96, 96, CancellationToken.None);
+
+        Assert.Equal(2, result.captures);
+        Assert.Equal(2, engine.Calls);
+        Assert.Same(firstBlock, result.block);
+        Assert.Equal(first, result.ocr.CaptureRegion);
+    }
+
+    private static BlockSelectionResult EmptyBlock()
+        => new(null, PhysicalRect.Empty, Array.Empty<OcrLine>(), NoBlockFound: true);
+
+    [Fact]
+    public async Task RecaptureWithUnchangedBounds_DoesNotRepeatOcr()
+    {
+        var region = new PhysicalRect(0, 0, 1200, 720);
+        var capture = new FakeScreenCapture { CaptureAroundFunc = (_, _) => FakeScreenCapture.CreateFrame(region, Monitor) };
+        var firstBlock = Block(new PhysicalRect(5, 280, 800, 30));
+        var selector = new FakeBlockSelector { SelectFunc = (_, _, _) => firstBlock };
+        var engine = new RecordingEngine();
+        var coordinator = Create(engine, capture, selector: selector);
+
+        var result = await coordinator.SelectBlockWithRetryAsync(new PhysicalPoint(600, 295), Monitor, 96, 96, CancellationToken.None);
+
+        Assert.Equal(2, result.captures);
+        Assert.Equal(1, engine.Calls);
+        Assert.Same(firstBlock, result.block);
+    }
+
+    [Fact]
     public async Task GenuinelyClippedCrop_StillRetries()
     {
         var first = new PhysicalRect(200, 0, 1200, 720);

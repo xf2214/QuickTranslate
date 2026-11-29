@@ -44,6 +44,13 @@ public partial class SelectionOverlayWindow : Window, IPhysicalPlacementAware
     {
         if (IsDragging == isDragging) return;
         IsDragging = isDragging;
+        if (isDragging)
+        {
+            ScanTranslate.BeginAnimation(TranslateTransform.XProperty, null);
+            ScanLine.CacheMode = null;
+            ScanPanel.BeginAnimation(UIElement.OpacityProperty, null);
+            ScanPanel.Opacity = 1;
+        }
         ApplyElementVisibility();
     }
 
@@ -115,6 +122,10 @@ public partial class SelectionOverlayWindow : Window, IPhysicalPlacementAware
         if (IsPreviewMode)
         {
             BeginPreviewEntryAnimation();
+        }
+        else if (IsDragging)
+        {
+            Opacity = 1;
         }
         else if (IsDebugBoxMode)
         {
@@ -251,13 +262,16 @@ public partial class SelectionOverlayWindow : Window, IPhysicalPlacementAware
 
     public void ApplyLayout(DipRect dipRect)
     {
-        LastLayoutRect = dipRect;
-
         this.Left = dipRect.X - 2;
         this.Top = dipRect.Y - 2;
         this.Width = dipRect.Width + 4;
         this.Height = dipRect.Height + 4;
+        ApplyContentLayout(dipRect);
+    }
 
+    private void ApplyContentLayout(DipRect dipRect)
+    {
+        LastLayoutRect = dipRect;
         SelectionBorder.Width = Math.Max(0, dipRect.Width);
         SelectionBorder.Height = Math.Max(0, dipRect.Height);
         SelectionBorder.HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch;
@@ -289,26 +303,19 @@ public partial class SelectionOverlayWindow : Window, IPhysicalPlacementAware
         uint dpiY,
         PhysicalRect? monitorPhysicalBounds = null,
         double? monitorDipLeft = null,
-        double? monitorDipTop = null)
+        double? monitorDipTop = null,
+        bool showIfHidden = false)
     {
-        LastPhysicalBox = physicalBox;
-        LastDpiX = dpiX;
-        LastDpiY = dpiY;
-        LastMonitorBounds = monitorPhysicalBounds;
-        LastMonitorDipLeft = monitorDipLeft;
-        LastMonitorDipTop = monitorDipTop;
-
         var (l, t, w, h) = PerMonitorDpiHelpers.ToDip(
             physicalBox, dpiX, dpiY, monitorPhysicalBounds, monitorDipLeft, monitorDipTop);
-        // DIP 路径先行（保持 LastLayoutRect/内部元素布局语义），随后 HWND 物理定位覆盖：
-        // 窗口创建时刻的 DPI 认知 ≠ 目标屏 DPI 时（高缩放/混合 DPI/启动后改分辨率），
-        // DIP 换算会按错误比例缩放且不触发 WM_DPICHANGED，物理写入是唯一确定性定位。
-        ApplyLayout(new DipRect(l, t, w, h));
+        // 布置内部元素，窗口 DIP 几何与最终 HWND 物理定位交给同一个调用。
+        ApplyContentLayout(new DipRect(l, t, w, h));
         WindowPhysicalPlacement.SetPhysicalBounds(
             this, physicalBox, dpiX, dpiY, padDip: 2, topmost: true, setDipSize: true,
             monitorPhysicalBounds: monitorPhysicalBounds,
             monitorDipLeft: monitorDipLeft,
-            monitorDipTop: monitorDipTop);
+            monitorDipTop: monitorDipTop,
+            showIfHidden: showIfHidden);
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -327,18 +334,7 @@ public partial class SelectionOverlayWindow : Window, IPhysicalPlacementAware
         uint newDpiX = (uint)Math.Round(e.NewDpi.PixelsPerInchX);
         uint newDpiY = (uint)Math.Round(e.NewDpi.PixelsPerInchY);
 
-        LastDpiX = newDpiX;
-        LastDpiY = newDpiY;
-
-        // DIP 重算（窗口 DPI 已更新，换算自洽）+ 物理重定位：
-        // 关键：保留 LastMonitorBounds 与 LastMonitorDipLeft，确保跨屏/高缩放屏定位基准不漂移
-        var (l, t, w, h) = PerMonitorDpiHelpers.ToDip(
-            LastPhysicalBox.Value, newDpiX, newDpiY, LastMonitorBounds, LastMonitorDipLeft, LastMonitorDipTop);
-        ApplyLayout(new DipRect(l, t, w, h));
-        WindowPhysicalPlacement.SetPhysicalBounds(
-            this, LastPhysicalBox.Value, newDpiX, newDpiY, padDip: 2, topmost: true, setDipSize: true,
-            monitorPhysicalBounds: LastMonitorBounds,
-            monitorDipLeft: LastMonitorDipLeft,
-            monitorDipTop: LastMonitorDipTop);
+        ApplyPhysicalLayout(LastPhysicalBox.Value, newDpiX, newDpiY,
+            LastMonitorBounds, LastMonitorDipLeft, LastMonitorDipTop);
     }
 }

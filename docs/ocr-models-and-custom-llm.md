@@ -4,19 +4,19 @@
 
 ## OCR 模型
 
-### 当前默认：PP-OCRv6 medium
+### 默认模型 PP-OCRv6 Small
 
 | 文件 | 来源 | 说明 |
 |------|------|------|
-| `det.onnx` | [HoVDuc/ppocrv5-onnx](https://github.com/HoVDuc/ppocrv5-onnx) Release v1.1.0 的 medium ZIP | 文本检测，62,032,837 字节 |
-| `rec.onnx` | 同一 Release 的 medium recognition ZIP | 文本识别，76,554,979 字节，18,710 个输出类别 |
-| `ppocr_keys.txt` | rec ZIP 内 `inference.yml` 的 `PostProcess.character_dict` | 18,708 个字符，UTF-8 无 BOM、LF 换行 |
+| `det.onnx` | PaddlePaddle 官方 Small 检测模型 | 文本检测，9,880,512 字节 |
+| `rec.onnx` | PaddlePaddle 官方 Small 识别模型 | 文本识别，21,159,378 字节，18,710 个输出类别 |
+| `ppocr_keys.txt` | 清单指定的 ZIP 中 `inference.yml` 的 `PostProcess.character_dict` | 18,708 个字符，UTF-8 无 BOM、LF 换行 |
 | `cls.onnx` | `paddleocr.bj.bcebos.com` 直链，可选 | 180° 方向分类；缺失不阻断主流程 |
 | `version.json` | 随应用分发、复制到下载目录 | 检测、识别、字符字典的 SHA-256 清单 |
 
-medium 的检测与识别 SHA-256 可对照 PaddlePaddle 官方 [检测模型](https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx/blob/main/inference.onnx) 与 [识别模型](https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/blob/main/inference.onnx)。当前镜像权重与清单中的这两个官方文件哈希一致。
+具体模型版本、地址和 SHA-256 见随包分发的 [模型清单](../assets/models/version.json)。
 
-开发资产放 `assets/models/`；应用随包资产放 `BaseDirectory/assets/models/`；应用下载器写入用户数据目录的 `models/`。引擎保留已有模型路径搜索规则。
+开发资产放 `assets/models/`，随包资产放 `BaseDirectory/assets/models/`，应用下载器写入用户数据目录的 `models/`。引擎使用随包清单校验每套模型，用户目录和随包目录都可以提供匹配的文件。没有随包清单的旧安装仍可加载完整模型。
 
 ### 推理约定
 
@@ -34,11 +34,9 @@ medium 的检测与识别 SHA-256 可对照 PaddlePaddle 官方 [检测模型](h
 .\scripts\download-v6-final.ps1
 ```
 
-脚本默认写入仓库 `assets/models/`，也可传 `-TargetDir`。应用内 `ModelDownloader` 按 URL 复用 rec ZIP，并从配套 YAML 的 `PostProcess.character_dict` 生成字符字典（也兼容历史顶层格式）。C# 与 PowerShell 均处理列表缩进、字符串转义和字段边界。方向分类器下载失败只告警。
+脚本默认写入仓库 `assets/models/`，也可传 `-TargetDir`。脚本和应用下载器都按同一清单读取下载地址，从指定压缩包的 YAML 生成字符字典。方向分类器为可选资产，已有文件可以保留。
 
-应用下载器完成后真实计算 SHA-256，要求必需文件存在、清单有效且哈希匹配；缺失或损坏的清单不能再报告“校验成功”。`AllModelFilesExist()` 只检查必需文件存在，不等同于完整性校验。当前 `cls` 清单未配置哈希，因此对它只执行可选文件策略；不声称它已通过哈希验证。
-
-如已有文件损坏，下载器会返回校验失败；移除对应损坏文件后重试下载。现有下载流程只补缺失文件，不自动覆盖已有模型。命令行脚本完成后可在 Windows 运行 `Category=Model` 的完整性测试，确认实际模型和字符表匹配。
+下载器会自动重取缺失或哈希失配的必需文件，在临时目录校验完整集合后再安装。若下载或校验失败，原文件仍可恢复。可在 Windows 运行 `Category=Model` 的测试，确认实际模型和字符表匹配。
 
 ## 自定义 OpenAI 兼容翻译
 

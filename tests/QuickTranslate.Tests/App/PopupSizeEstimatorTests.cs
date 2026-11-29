@@ -41,7 +41,7 @@ public class PopupSizeEstimatorTests
     {
         var (w1, h1) = PopupSizeEstimator.EstimateBlockPopupSize("Hello world", "你好世界", 1920, 1080);
         Assert.InRange(w1, 340, 640);
-        Assert.InRange(h1, 200, 1080 * 0.6);
+        Assert.InRange(h1, 190, 600);
 
         var longSrc = new string('a', 2000);
         var longDst = new string('译', 500);
@@ -57,7 +57,7 @@ public class PopupSizeEstimatorTests
         // 短译文不再拉满宽：自然宽远小于 minW 时应取下限 340
         var (w, h) = PopupSizeEstimator.EstimateBlockPopupSize("Hello world", "你好世界", 1920, 1080);
         Assert.Equal(340, w);
-        Assert.InRange(h, 200, 1080 * 0.6);
+        Assert.InRange(h, 190, 600);
     }
 
     [Fact]
@@ -69,7 +69,7 @@ public class PopupSizeEstimatorTests
         var (wMed, hMed) = PopupSizeEstimator.EstimateBlockPopupSize("Hello world", mediumText, 1920, 1080);
         Assert.True(wMed > 340 && wMed < 640, $"medium width should be adaptive, got {wMed}");
         Assert.True(wMed > wShort, $"medium {wMed} should be wider than short {wShort}");
-        Assert.InRange(hMed, 200, 1080 * 0.6);
+        Assert.InRange(hMed, 190, 600);
     }
 
     [Fact]
@@ -79,7 +79,7 @@ public class PopupSizeEstimatorTests
         var longText = new string('a', 2000);
         var (w, h) = PopupSizeEstimator.EstimateBlockPopupSize(longText, longText, 1920, 1080);
         Assert.Equal(640, w);
-        Assert.InRange(h, 200, 1080 * 0.6);
+        Assert.InRange(h, 190, 600);
     }
 
     [Fact]
@@ -96,11 +96,11 @@ public class PopupSizeEstimatorTests
     [Fact]
     public void BlockPopup_TinyWorkArea_ClampsWidthAndHeight()
     {
-        // 极小工作区：宽度被钳制到 340，高度仍被钳制到 [200,240]
+        // 极小工作区仍保留最小宽度，高度限制在工作区的 60%。
         var longText = new string('a', 2000);
         var (w, h) = PopupSizeEstimator.EstimateBlockPopupSize(longText, longText, 400, 300);
         Assert.Equal(340, w);
-        Assert.InRange(h, 200, 240);
+        Assert.Equal(180, h);
     }
 
     [Fact]
@@ -109,15 +109,15 @@ public class PopupSizeEstimatorTests
         // 错误路径：source 为 null / 空串，尺寸仍在合法界内
         var (w1, h1) = PopupSizeEstimator.EstimateBlockPopupSize(null, "你好", 1920, 1080);
         Assert.InRange(w1, 340, 640);
-        Assert.InRange(h1, 200, 1080 * 0.6);
+        Assert.InRange(h1, 110, 150);
 
         var (w2, h2) = PopupSizeEstimator.EstimateBlockPopupSize("", "Hi", 1920, 1080);
         Assert.InRange(w2, 340, 640);
-        Assert.InRange(h2, 200, 1080 * 0.6);
+        Assert.InRange(h2, 110, 150);
 
         var (w3, h3) = PopupSizeEstimator.EstimateBlockPopupSize(null, null, 1920, 1080);
         Assert.InRange(w3, 340, 640);
-        Assert.InRange(h3, 200, 1080 * 0.6);
+        Assert.InRange(h3, 110, 150);
     }
 
     [Fact]

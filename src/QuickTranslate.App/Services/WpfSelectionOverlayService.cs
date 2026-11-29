@@ -15,11 +15,19 @@ public class WpfSelectionOverlayService : ISelectionOverlayService
     private readonly IDpiMapper _dpiMapper;
     private readonly IOptions<AppSettings>? _appSettings;
     private readonly Dictionary<MonitorId, (SelectionOverlayWindow window, uint dpiX, uint dpiY)> _windows = new();
+    internal event Action? MonitorDpiChanged;
 
     public WpfSelectionOverlayService(IDpiMapper dpiMapper, IOptions<AppSettings>? appSettings = null)
     {
         _dpiMapper = dpiMapper;
         _appSettings = appSettings;
+    }
+
+    private SelectionOverlayWindow CreateWindow()
+    {
+        var window = new SelectionOverlayWindow();
+        window.DpiChanged += (_, _) => MonitorDpiChanged?.Invoke();
+        return window;
     }
 
     private static void RunOnUi(Action a)
@@ -61,10 +69,15 @@ public class WpfSelectionOverlayService : ISelectionOverlayService
         // HWND creation / EnsureHandle + measured placement completing before OCR/selection
         // continues and before any subsequent Update/Hide. Non-blocking here would race
         // IsVisible/Handle checks and cause flicker/misplaced overlay under contention.
-        RunOnUi(() => ShowCore(physicalBox, monitorId, dpiX, dpiY, preview));
+        RunOnUi(() => ShowCore(physicalBox, monitorId, dpiX, dpiY, preview, dragging: false));
     }
 
-    private void ShowCore(PhysicalRect physicalBox, MonitorId monitorId, uint dpiX, uint dpiY, bool preview)
+    public void ShowDragging(PhysicalRect physicalBox, MonitorId monitorId, uint dpiX = 96, uint dpiY = 96)
+    {
+        RunOnUi(() => ShowCore(physicalBox, monitorId, dpiX, dpiY, preview: false, dragging: true));
+    }
+
+    private void ShowCore(PhysicalRect physicalBox, MonitorId monitorId, uint dpiX, uint dpiY, bool preview, bool dragging)
     {
         bool needsRecreate = true;
         if (_windows.TryGetValue(monitorId, out var entry))
@@ -83,7 +96,7 @@ public class WpfSelectionOverlayService : ISelectionOverlayService
         SelectionOverlayWindow window;
         if (needsRecreate || !_windows.TryGetValue(monitorId, out entry))
         {
-            window = new SelectionOverlayWindow();
+            window = CreateWindow();
             _windows[monitorId] = (window, dpiX, dpiY);
         }
         else
@@ -93,17 +106,11 @@ public class WpfSelectionOverlayService : ISelectionOverlayService
         }
 
         window.SetDebugBoxMode(_appSettings?.Value.DebugOverlayMode == true);
-        window.SetDragState(false);
+        window.SetDragState(dragging);
         window.SetPreviewMode(preview);
-        window.ApplyPhysicalLayout(physicalBox, dpiX, dpiY);
-
+        window.ApplyPhysicalLayout(physicalBox, dpiX, dpiY, showIfHidden: dragging);
         if (!window.IsVisible)
         {
-            IntPtr hwnd = new WindowInteropHelper(window).Handle;
-            if (hwnd == IntPtr.Zero)
-            {
-                hwnd = new WindowInteropHelper(window).EnsureHandle();
-            }
             window.Show();
             WindowPhysicalPlacement.SetPhysicalBounds(window, physicalBox, dpiX, dpiY, padDip: 2);
         }
@@ -119,18 +126,8 @@ public class WpfSelectionOverlayService : ISelectionOverlayService
         if (_windows.TryGetValue(monitorId, out var entry))
         {
             entry.window.SetDragState(true);
-            entry.window.ApplyPhysicalLayout(physicalBox, dpiX, dpiY);
+            entry.window.ApplyPhysicalLayout(physicalBox, dpiX, dpiY, showIfHidden: true);
             _windows[monitorId] = (entry.window, dpiX, dpiY);
-            if (!entry.window.IsVisible)
-            {
-                IntPtr hwnd = new WindowInteropHelper(entry.window).Handle;
-                if (hwnd == IntPtr.Zero)
-                {
-                    hwnd = new WindowInteropHelper(entry.window).EnsureHandle();
-                }
-                entry.window.Show();
-                WindowPhysicalPlacement.SetPhysicalBounds(entry.window, physicalBox, dpiX, dpiY, padDip: 2);
-            }
         }
     }
 
@@ -195,7 +192,7 @@ public class WpfSelectionOverlayService : ISelectionOverlayService
                     _windows.Remove(mid);
                 }
 
-                var window = new SelectionOverlayWindow();
+                var window = CreateWindow();
                 // EnsureHandle 只创建不显示；1x1 定位到屏内左上角使窗口获得该屏 DPI
                 WindowPhysicalPlacement.SetPhysicalBounds(
                     window, new PhysicalRect(monitor.Bounds.X, monitor.Bounds.Y, 1, 1),

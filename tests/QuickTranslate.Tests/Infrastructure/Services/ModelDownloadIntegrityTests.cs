@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Net;
 using Microsoft.Extensions.Logging.Abstractions;
 using QuickTranslate.Infrastructure.AppData;
 using QuickTranslate.Infrastructure.Services;
@@ -26,7 +27,7 @@ public sealed class ModelDownloadIntegrityTests : IDisposable
                 File.WriteAllBytes(Path.Combine(downloader.TargetDirectory, name + "." + format), bytes);
             manifest[key] = new
             {
-                name, format, optional, version = "fixture-v1",
+                name, format, optional, version = "fixture-v1", url = $"https://models.test/{name}",
                 sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant()
             };
         }
@@ -56,22 +57,57 @@ public sealed class ModelDownloadIntegrityTests : IDisposable
     }
 
     [Fact]
-    public async Task DownloadWithExistingCorruptFile_DoesNotReportSuccess()
+    public async Task DownloadWithExistingCorruptRecognizer_RepairsOnlyThatFile()
     {
-        var downloader = Create();
-        WriteValidModels(downloader, includeClassifier: true);
+        var handler = new FixtureHandler("fixture-rec");
+        var downloader = CreateWithManifest(handler);
         File.WriteAllText(Path.Combine(downloader.TargetDirectory, "rec.onnx"), "corrupted");
 
-        Assert.False(await downloader.DownloadAsync());
+        Assert.True(await downloader.DownloadAsync());
+        Assert.True(downloader.VerifySha256());
+        Assert.Equal(["https://models.test/rec"], handler.Requests);
     }
 
     [Fact]
     public async Task DownloadWithExistingVerifiedFiles_SucceedsWithoutNetwork()
     {
-        var downloader = Create();
-        WriteValidModels(downloader, includeClassifier: true);
+        var handler = new FixtureHandler("unexpected");
+        var downloader = CreateWithManifest(handler);
 
         Assert.True(await downloader.DownloadAsync());
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task DownloadWithBadReplacement_DoesNotOverwriteAnExistingModel()
+    {
+        var downloader = CreateWithManifest(new FixtureHandler("invalid download"));
+        var recPath = Path.Combine(downloader.TargetDirectory, "rec.onnx");
+        File.WriteAllText(recPath, "legacy-rec");
+
+        Assert.False(await downloader.DownloadAsync());
+        Assert.Equal("legacy-rec", File.ReadAllText(recPath));
+    }
+
+    private ModelDownloader CreateWithManifest(FixtureHandler handler)
+    {
+        string manifestPath = Path.Combine(_root, "bundled-version.json");
+        var downloader = new ModelDownloader(new TestAppData(_root), NullLogger<ModelDownloader>.Instance,
+            null, () => manifestPath, () => new HttpClient(handler, disposeHandler: false));
+        WriteValidModels(downloader, includeClassifier: true);
+        File.Copy(Path.Combine(downloader.TargetDirectory, "version.json"), manifestPath);
+        return downloader;
+    }
+
+    private sealed class FixtureHandler(string response) : HttpMessageHandler
+    {
+        public List<string> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request.RequestUri!.AbsoluteUri);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(response) });
+        }
     }
 
     [Theory]

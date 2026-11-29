@@ -9,13 +9,13 @@ namespace QuickTranslate.Benchmarks;
 public class EnvReport
 {
     public string AppCommit { get; set; } = "unknown";
-    public string ModelVersion { get; set; } = "MOCK";
+    public string ModelVersion { get; set; } = "unknown";
     public string Cpu { get; set; } = "n/a";
     public int MemoryGB { get; set; }
     public string OSVersion { get; set; } = "";
     public uint Dpi { get; set; } = 96;
     public string Resolution { get; set; } = "";
-    public string NetworkRegion { get; set; } = "local-only - offline mock";
+    public string NetworkRegion { get; set; } = "local-only (offline)";
     public long When { get; set; }
 
     public static EnvReport Collect(string repoRoot)
@@ -55,10 +55,7 @@ public class EnvReport
             {
                 var json = File.ReadAllText(versionPath);
                 using var doc = JsonDocument.Parse(json);
-                if (doc.RootElement.TryGetProperty("ppocr_version", out var ver))
-                {
-                    report.ModelVersion = ver.GetString() ?? "MOCK";
-                }
+                report.ModelVersion = GetModelVersion(doc.RootElement);
             }
             catch
             {
@@ -103,5 +100,27 @@ public class EnvReport
 
         report.When = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         return report;
+    }
+
+    internal static string GetModelVersion(JsonElement manifest)
+    {
+        string? detector = GetAssetVersion("det");
+        string? recognizer = GetAssetVersion("rec");
+        if (detector != null || recognizer != null)
+            return $"det: {detector ?? "unknown"}, rec: {recognizer ?? "unknown"}";
+
+        return ReadString(manifest, "ppocr_version") ?? "unknown";
+
+        string? GetAssetVersion(string name) =>
+            manifest.ValueKind == JsonValueKind.Object && manifest.TryGetProperty(name, out var asset)
+                ? ReadString(asset, "version") : null;
+
+        static string? ReadString(JsonElement parent, string name)
+        {
+            if (parent.ValueKind != JsonValueKind.Object || !parent.TryGetProperty(name, out var element) ||
+                element.ValueKind != JsonValueKind.String) return null;
+            var value = element.GetString();
+            return string.IsNullOrWhiteSpace(value) ? null : value;
+        }
     }
 }

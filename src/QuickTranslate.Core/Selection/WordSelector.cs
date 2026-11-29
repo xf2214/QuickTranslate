@@ -118,15 +118,15 @@ public class WordSelector : IWordSelector
         if (h1.Count > 0)
         {
             // 排序分两级：
-            // 1) 光标真正落在词框内（含少量 padding）的候选优先，按面积取小
-            //    （嵌套框场景选更精确的内框），平局取中心更近者；
-            // 2) 仅靠行容差命中的候选（光标在两行容差重叠区等）不再按面积取小——
+            // 1) 词框命中优先于仅靠词框容差命中；同级按面积取小，再按中心距离；
+            // 2) 仅靠行容差命中的候选（光标在两行容差重叠区等）不按面积取小。
             //    那样会选中另一行的小词导致选框偏离鼠标，改按到词框距离取近，
             //    平局取中心更近者。
             var insideHits = h1.Where(x => BoxContainsPadded(x.Candidate.Box, anchor, x.LineBox.Height)).ToList();
             var best = insideHits.Count > 0
                 ? insideHits
-                    .OrderBy(x => x.Candidate.Box.Width * x.Candidate.Box.Height)
+                    .OrderByDescending(x => x.Candidate.Box.Contains(anchor))
+                    .ThenBy(x => x.Candidate.Box.Width * x.Candidate.Box.Height)
                     .ThenBy(x => ComputeDistanceToCenter(anchor, x.Candidate.Box))
                     .First()
                 : h1
@@ -176,7 +176,7 @@ public class WordSelector : IWordSelector
             NoTextFound: true);
     }
 
-    /// <summary>光标是否落在词框内（四周各留 2px 容差），用于区分“真命中”与“行容差命中”。</summary>
+    /// <summary>使用按行高计算的词框容差，区分贴近词框与仅贴近整行的候选。</summary>
     private static bool BoxContainsPadded(PhysicalRect box, PhysicalPoint anchor, int lineBoxHeight)
     {
         int hPad = Math.Max(3, lineBoxHeight / 8);

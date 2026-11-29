@@ -1,3 +1,8 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
+using QuickTranslate.App.Windows;
 using System.Globalization;
 using System.Threading;
 using QuickTranslate.App.Services;
@@ -128,4 +133,78 @@ public class PopupFitRegressionTests
             }
         });
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BlockPopup_ExpandsScrollableOriginal_AndKeepsFooterReachable(bool detailed)
+    {
+        RunOnSta(() =>
+        {
+            var window = new BlockPopupWindow();
+            try
+            {
+                var sourceLines = Enumerable.Range(1, 24).Select(line => $"Original line {line}.");
+                window.ApplyDisplayMode(detailed);
+                window.ResetContent(string.Join('\n', sourceLines));
+
+                var preview = (TextBlock)window.FindName("SourcePreview");
+                var sourceToggle = (ToggleButton)window.FindName("SourceToggle");
+                var sourceScroll = (ScrollViewer)window.FindName("SourceScroll");
+                var sourceText = (TextBlock)window.FindName("SourceText");
+                var lineCount = (TextBlock)window.FindName("SourceLineCount");
+                var copy = (Button)window.FindName("CopyButton");
+                var translation = (TextBlock)window.FindName("TranslationText");
+                var streaming = (Border)window.FindName("StreamingBadge");
+
+                Assert.True(sourceToggle.Focusable);
+                Assert.Equal(detailed ? Visibility.Visible : Visibility.Collapsed, preview.Visibility);
+                Assert.Equal(Visibility.Collapsed, sourceScroll.Visibility);
+                Assert.Equal(Visibility.Collapsed, lineCount.Visibility);
+                Assert.False(copy.IsEnabled);
+                Assert.Equal("正在翻译…", translation.Text);
+
+                window.UpdateHeader(24);
+                window.AppendChunk("第一行。");
+                window.AppendChunk("\n第二行。");
+                Assert.True(copy.IsEnabled);
+                Assert.Equal(detailed ? Visibility.Visible : Visibility.Collapsed, streaming.Visibility);
+                var expectedRuns = detailed
+                    ? new[] { window.DisplayText }
+                    : new[] { window.DisplayText, PopupChrome.StreamingCursor };
+                Assert.Equal(expectedRuns, translation.Inlines.OfType<Run>().Select(run => run.Text));
+                window.ToggleSourceExpansion();
+
+                var size = new Size(400, 300);
+                window.RootBorder.Measure(size);
+                window.RootBorder.Arrange(new Rect(size));
+                window.RootBorder.UpdateLayout();
+                Assert.True(sourceToggle.IsChecked == true);
+                Assert.Equal(Visibility.Collapsed, preview.Visibility);
+                Assert.Equal(Visibility.Visible, sourceScroll.Visibility);
+                Assert.True(sourceScroll.ScrollableHeight > 0);
+                Assert.EndsWith("Original line 24.", sourceText.Text, StringComparison.Ordinal);
+                Assert.Equal("24 行", lineCount.Text);
+                var copyBottom = copy.TranslatePoint(new Point(0, copy.ActualHeight), window.RootBorder).Y;
+                Assert.InRange(copyBottom, 1, size.Height);
+
+                window.MarkStreamCompleted();
+                Assert.Equal("第一行。\n第二行。", translation.Text);
+                Assert.Single(translation.Inlines);
+                Assert.Equal(Visibility.Collapsed, streaming.Visibility);
+                window.ResetContent();
+                window.ShowError("网络不可用");
+                window.MarkStreamCompleted();
+                Assert.False(sourceToggle.IsChecked == true);
+                Assert.Equal(Visibility.Collapsed, sourceScroll.Visibility);
+                Assert.Equal("网络不可用", translation.Text);
+                Assert.False(copy.IsEnabled);
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+    }
+
 }

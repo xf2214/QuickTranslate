@@ -207,6 +207,34 @@ public class RouterCacheIsolationTests
     }
 
     [Fact]
+    public async Task DictionaryFormatRefreshesOldOnlineWordResultAndReusesBlockResult()
+    {
+        // Version 4 keys for "hello", "zh-CN", and the default TestProvider settings.
+        const string oldDigest = "7b72d5cbc956806649fb4f38b17349beb9e63038113073491193afc9a18bc32c";
+        const string oldWordKey = "auto|zh-cn|0|v4:" + oldDigest;
+        const string oldBlockKey = "auto|zh-cn|1|v4:" + oldDigest;
+        using var l2 = new SqliteTranslationCache(":memory:", 100, NullLogger<SqliteTranslationCache>.Instance);
+        await l2.AddAsync(oldWordKey, new TranslationResult(oldWordKey, "hello", "旧单词译文", "zh-CN"));
+        await l2.AddAsync(oldBlockKey, new TranslationResult(oldBlockKey, "hello", "旧段落译文", "zh-CN"));
+
+        var provider = new Provider();
+        var router = Router(provider, l2: l2);
+        var word = await router.TranslateWordAsync("hello", "zh-CN");
+        Assert.False(word.FromCache);
+        Assert.NotEqual("旧单词译文", word.TargetText);
+
+        var freshRouter = Router(provider, l2: l2);
+        var cachedWord = await freshRouter.TranslateWordAsync("hello", "zh-CN");
+        Assert.True(cachedWord.FromCache);
+        Assert.Equal(word.TargetText, cachedWord.TargetText);
+
+        var block = await freshRouter.TranslateBlockAsync("hello", "zh-CN");
+        Assert.True(block.FromCache);
+        Assert.Equal("旧段落译文", block.TargetText);
+        Assert.Equal(1, provider.Calls);
+    }
+
+    [Fact]
     public async Task L2Cache_RetainsModeAndSettingsIsolationAcrossRouterInstances()
     {
         // An in-memory SQLite database exercises real serialization and lookup without disk state.

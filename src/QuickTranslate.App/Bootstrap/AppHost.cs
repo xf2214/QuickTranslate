@@ -8,7 +8,6 @@ using QuickTranslate.App.Services;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Infrastructure;
-using QuickTranslate.Infrastructure.Services;
 using QuickTranslate.Platform;
 using QuickTranslate.Platform.Automation;
 using QuickTranslate.Platform.Hotkeys;
@@ -19,21 +18,14 @@ namespace QuickTranslate.App.Bootstrap;
 public static class AppHost
 {
     /// <summary>
-    /// Build the Host. DI composition no longer blocks on disk/DPAPI IO:
-    /// ServiceCollectionExtensions now eager-starts SettingsManager.LoadAsync at registration time
-    /// and a HostedService (SettingsInitializationService) awaits it during Host.StartAsync.
-    /// Build itself stays synchronous and fast (Tray Ready &lt;1s). The HostedService patches the
-    /// cached IOptions.AppSettings value in-place before any hotkey can fire (hotkeys are only
-    /// pumped after the WPF message loop starts, which is after host.Start completes).
-    /// Wire*Hotkey / WarmUp chain is intentionally left AS-IS this wave; their IOptions reads
-    /// during Build may transiently see defaults, but are corrected in-place before first use.
-    /// Coordinators capture IOptions reference and read Value at pipeline time, SettingsWindow
-    /// is opened lazily after Start, so both observe the loaded settings. This avoids
-    /// sync-over-async deadlock/startup jank while preserving the 'settings ready before first hotkey' invariant.
+    /// Compose the host. Host.Start loads settings before interaction services
+    /// capture client configuration or create OCR work.
     /// </summary>
-    public static IHost Build()
+    public static IHost Build() => Build(null);
+
+    internal static IHost Build(Action<IServiceCollection>? configure)
     {
-        var host = Host.CreateDefaultBuilder()
+        return Host.CreateDefaultBuilder()
             .ConfigureServices((context, services) =>
             {
                 services.AddInfrastructure(context.Configuration);
@@ -43,6 +35,7 @@ public static class AppHost
                     sp.GetRequiredService<ILogger<WinFormsTrayIconService>>(),
                     sp));
                 services.AddSingleton<IHotkeyBroker, DefaultHotkeyBroker>();
+                services.AddSingleton<InteractionSession>();
                 services.AddSingleton<WordInteractionCoordinator>();
                 services.AddSingleton<IInteractionCoordinator>(sp => sp.GetRequiredService<WordInteractionCoordinator>());
                 services.AddSingleton<BlockInteractionCoordinator>();
@@ -57,29 +50,25 @@ public static class AppHost
                 services.AddSingleton<IStatusIndicatorService, WpfStatusIndicatorService>();
                 services.AddSingleton<ISelectedTextProbe, UiAutomationSelectedTextProbe>();
                 services.AddTextToSpeech();
-            })
-            .ConfigureLogging((context, logging) =>
-            {
+                configure?.Invoke(services);
             })
             .Build();
+    }
 
-        RunModelVersionVerification(host.Services);
+    internal static void PrepareInteraction(IServiceProvider services)
+    {
         try
         {
             // 显示器探测/预热是优化与诊断层，失败不致命（物理定位本身不依赖预热）
-            StartupDisplayProbe.Run(host.Services);
+            StartupDisplayProbe.Run(services);
         }
         catch (Exception ex)
         {
-            using var tempLoggerFactory = LoggerFactory.Create(b => { });
-            tempLoggerFactory.CreateLogger(nameof(AppHost)).LogWarning(
+            services.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(AppHost)).LogWarning(
                 ex, "StartupDisplayProbe failed on startup (non-fatal)");
         }
-        WireBlockHotkey(host.Services);
-        WireWordHotkey(host.Services);
-        WarmUpInBackground(host.Services);
-
-        return host;
+        WireBlockHotkey(services);
+        WireWordHotkey(services);
     }
 
     /// <summary>
@@ -87,21 +76,29 @@ public static class AppHost
     /// 本地词典 packed 解析也要数十毫秒——若不预热，首次按热键的识别会吞下全部加载耗时。
     /// 预热失败不致命：真实管线首次识别时仍会惰性初始化。
     /// </summary>
-    private static void WarmUpInBackground(IServiceProvider services)
+    internal static void WarmUpInBackground(IServiceProvider services)
     {
         var logger = services.GetRequiredService<ILoggerFactory>().CreateLogger("QuickTranslate.App.Bootstrap.AppHost");
+        var stopping = services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping;
         _ = Task.Run(async () =>
         {
             var sw = Stopwatch.StartNew();
             try
             {
                 var ocr = services.GetRequiredService<IOcrEngine>();
-                await ocr.WarmUpAsync().ConfigureAwait(false);
+                await ocr.WarmUpAsync(stopping).ConfigureAwait(false);
+            }
+            catch (Exception) when (stopping.IsCancellationRequested)
+            {
+                return;
             }
             catch (Exception ex)
             {
                 logger.LogWarning(ex, "OCR warm-up failed (non-fatal); first recognition will initialize lazily");
             }
+
+            if (stopping.IsCancellationRequested)
+                return;
 
             try
             {
@@ -119,21 +116,6 @@ public static class AppHost
             // 内层已 catch 业务异常；此处只兜 logger 本身抛出的极端情况，避免 UnobservedTaskException
             try { logger.LogError(t.Exception, "Warm-up background task faulted"); } catch { }
         }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
-    }
-
-    private static void RunModelVersionVerification(IServiceProvider services)
-    {
-        try
-        {
-            var verifier = services.GetRequiredService<ModelVersionVerifier>();
-            verifier.Verify();
-        }
-        catch (Exception ex)
-        {
-            using var tempLoggerFactory = LoggerFactory.Create(b => { });
-            var tempLogger = tempLoggerFactory.CreateLogger(nameof(AppHost));
-            tempLogger.LogWarning(ex, "ModelVersionVerifier.Verify failed on startup (non-fatal)");
-        }
     }
 
     private static void WireWordHotkey(IServiceProvider services)
@@ -156,6 +138,7 @@ public static class AppHost
         var settings = services.GetRequiredService<IOptions<AppSettings>>().Value;
         var logger = services.GetRequiredService<ILogger<BlockInteractionCoordinator>>();
 
+        services.GetRequiredService<WpfSelectionOverlayService>().MonitorDpiChanged += blockCoord.InvalidateRectangleMonitor;
         blockCoord.Start();
 
         broker.HotkeyFired += (sender, e) =>

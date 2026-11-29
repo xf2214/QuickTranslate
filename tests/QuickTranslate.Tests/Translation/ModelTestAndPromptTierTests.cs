@@ -24,6 +24,8 @@ public class PromptTierTests
         Assert.StartsWith("You are a professional translator.", p);
         Assert.Contains("Simplified Chinese", p);
         Assert.Contains("Output ONLY the translation.", p);
+        Assert.Contains("Preserve paragraph breaks, headings, and lists.", p);
+        Assert.Contains("Keep numbers, URLs, paths, and code identifiers intact.", p);
     }
 
     [Fact]
@@ -31,7 +33,7 @@ public class PromptTierTests
     {
         var p = CustomOpenAiTranslationProvider.BuildSystemPrompt(Req(TranslationQuality.Fast));
         Assert.StartsWith("You are a fast translation engine.", p);
-        Assert.Contains("Be brief and direct.", p);
+        Assert.Contains("Be brief and direct while translating every detail.", p);
     }
 
     [Fact]
@@ -53,14 +55,19 @@ public class PromptTierTests
         Assert.NotEqual(fast, best);
     }
 
-    [Fact]
-    public void WordMode_KeepsWordHint_AcrossAllTiers()
+    [Theory]
+    [InlineData(TranslationQuality.Fast, 2)]
+    [InlineData(TranslationQuality.Balanced, 3)]
+    [InlineData(TranslationQuality.Best, 4)]
+    public void WordMode_RequestsPlainDictionaryLines(TranslationQuality quality, int senseLimit)
     {
-        foreach (var q in new[] { TranslationQuality.Fast, TranslationQuality.Balanced, TranslationQuality.Best })
-        {
-            var p = CustomOpenAiTranslationProvider.BuildSystemPrompt(Req(q, TranslationMode.Word));
-            Assert.Contains("single word or short phrase", p);
-        }
+        var p = CustomOpenAiTranslationProvider.BuildSystemPrompt(Req(quality, TranslationMode.Word));
+        Assert.Contains("single word or short phrase", p);
+        Assert.Contains("dictionary entry in Simplified Chinese", p);
+        Assert.Contains($"up to {senseLimit} common senses", p);
+        Assert.Contains("one concise translation per line", p);
+        Assert.Contains("n., v., adj., adv.", p);
+        Assert.Contains("no headword, pronunciation, examples, numbering", p);
     }
 
     [Theory]

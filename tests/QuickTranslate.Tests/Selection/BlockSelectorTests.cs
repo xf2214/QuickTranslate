@@ -37,6 +37,18 @@ public class BlockSelectorTests
     }
 
     [Fact]
+    public void AnchorNearOneColumn_IgnoresFartherColumnAtTheSameHeight()
+    {
+        var nearby = MakeLine(100, 122, 202, 20, "Adjacent text");
+        var otherColumn = MakeLine(500, 110, 200, 20, "Far column");
+
+        var result = _selector.SelectBlock(CreateOcr(nearby, otherColumn), new PhysicalPoint(99, 120));
+
+        Assert.False(result.NoBlockFound);
+        Assert.Equal(nearby.Text, result.BlockText);
+    }
+
+    [Fact]
     public void Case1_ThreeUniformLines_AllMerged()
     {
         var line1 = MakeLine(100, 100, 800, 30, "Line 1");

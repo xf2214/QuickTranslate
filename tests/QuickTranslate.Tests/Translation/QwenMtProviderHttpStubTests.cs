@@ -13,6 +13,22 @@ namespace QuickTranslate.Tests.Translation;
 
 public class QwenMtProviderHttpStubTests
 {
+    [Fact]
+    public async Task DesktopQwenWithoutScopedKey_DoesNotUseLegacyOptionsOrMockTranslation()
+    {
+        var handler = new LambdaHandler((_, _) => throw new InvalidOperationException("Unconfigured provider sent HTTP"));
+        using var http = new HttpClient(handler);
+        var app = Options.Create(new AppSettings { TranslationProvider = TranslationProviderKind.QwenMt });
+        var options = Options.Create(new QwenMtOptions { ApiKey = "legacy-test-key", MockMode = true });
+        var provider = new QwenMtTranslationProvider(http, options, NullLogger<QwenMtTranslationProvider>.Instance, app);
+        var request = new TranslationRequest("Hello", null, "auto", "zh-CN", TranslationMode.Block);
+
+        var error = await Assert.ThrowsAsync<TranslationException>(async () =>
+        {
+            await foreach (var _ in provider.TranslateAsync(request, CancellationToken.None)) { }
+        });
+        Assert.Equal(TranslationErrorCode.ConfigurationRequired, error.ErrorCode);
+    }
     private static QwenMtTranslationProvider CreateProviderWithHandler(
         DelegatingHandler handler,
         Action<QwenMtOptions>? configure = null)
@@ -157,7 +173,7 @@ public class QwenMtProviderHttpStubTests
     }
 
     [Fact]
-    public async Task Request_Body_MatchesQwenMtContract_AndMapsLanguageNames()
+    public async Task BlockRequest_Body_MatchesQwenMtContract_AndMapsLanguageNames()
     {
         string? capturedUrl = null;
         string? capturedBody = null;
@@ -175,7 +191,7 @@ public class QwenMtProviderHttpStubTests
         var provider = CreateProviderWithHandler(handler);
         // target 传 zh-CN：官方 translation_options 要求英文全称 Chinese
         var req = new TranslationRequest("Hello", null, "auto", "zh-CN",
-            TranslationMode.Word, Guid.NewGuid(), TranslationQuality.Balanced);
+            TranslationMode.Block, Guid.NewGuid(), TranslationQuality.Balanced);
         await foreach (var _ in provider.TranslateAsync(req, CancellationToken.None)) { }
 
         Assert.NotNull(capturedUrl);
@@ -195,6 +211,46 @@ public class QwenMtProviderHttpStubTests
         var to = root.GetProperty("translation_options");
         Assert.Equal("auto", to.GetProperty("source_lang").GetString());
         Assert.Equal("Chinese", to.GetProperty("target_lang").GetString());
+    }
+
+    [Theory]
+    [InlineData(TranslationQuality.Fast, "qwen-mt-lite")]
+    [InlineData(TranslationQuality.Balanced, "qwen-mt-flash")]
+    [InlineData(TranslationQuality.Best, "qwen-mt-plus")]
+    public async Task WordRequest_UsesSingleUserPromptWithDictionaryFormat(TranslationQuality quality, string model)
+    {
+        string? capturedBody = null;
+        var handler = new LambdaHandler(async (req, ct) =>
+        {
+            capturedBody = await req.Content!.ReadAsStringAsync(ct);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "{\"choices\":[{\"message\":{\"content\":\"n. 棒球棒\\nv. 击打\"}}]}", Encoding.UTF8, "application/json")
+            };
+        });
+        var provider = CreateProviderWithHandler(handler);
+        var request = new TranslationRequest("bat", null, "en", "zh-CN", TranslationMode.Word, Quality: quality);
+        string? final = null;
+        await foreach (var chunk in provider.TranslateAsync(request, CancellationToken.None))
+        {
+            if (chunk.IsFinal) final = chunk.FullTranslation;
+        }
+
+        Assert.Equal("n. 棒球棒\nv. 击打", final);
+        Assert.NotNull(capturedBody);
+        using var doc = JsonDocument.Parse(capturedBody);
+        var root = doc.RootElement;
+        Assert.Equal(model, root.GetProperty("model").GetString());
+        Assert.False(root.TryGetProperty("translation_options", out _));
+        var messages = root.GetProperty("messages");
+        Assert.Equal(1, messages.GetArrayLength());
+        Assert.Equal("user", messages[0].GetProperty("role").GetString());
+        var prompt = messages[0].GetProperty("content").GetString();
+        Assert.Contains("The source language is English.", prompt);
+        Assert.Contains("dictionary entry in Simplified Chinese", prompt);
+        Assert.Contains("n., v., adj., adv.", prompt);
+        Assert.EndsWith("Source text:\nbat", prompt);
     }
 
     [Fact]
@@ -231,7 +287,7 @@ public class QwenMtProviderHttpStubTests
         });
 
         // 模拟设置窗口保存后就地更新同一 AppSettings 实例
-        var appSettings = new AppSettings { ResolvedApiKey = "key-before" };
+        var appSettings = new AppSettings { TranslationProvider = TranslationProviderKind.QwenMt };
         var opts = new QwenMtOptions
         {
             MockMode = false,
@@ -239,13 +295,15 @@ public class QwenMtProviderHttpStubTests
             Timeout = TimeSpan.FromSeconds(5),
             BaseAddress = "https://mock.test.local/"
         };
+        var endpoint = ChatCompletionsEndpoint.Normalize(opts.BaseAddress);
+        appSettings.SetResolvedApiKey("key-before", TranslationProviderKind.QwenMt, endpoint);
         var http = new HttpClient(handler) { BaseAddress = new Uri(opts.BaseAddress) };
         var provider = new QwenMtTranslationProvider(
             http, Options.Create(opts), NullLogger<QwenMtTranslationProvider>.Instance, Options.Create(appSettings));
 
         await foreach (var _ in provider.TranslateAsync(MakeRequest("a"), CancellationToken.None)) { }
 
-        appSettings.ResolvedApiKey = "key-after";
+        appSettings.SetResolvedApiKey("key-after", TranslationProviderKind.QwenMt, endpoint);
 
         await foreach (var _ in provider.TranslateAsync(MakeRequest("b"), CancellationToken.None)) { }
 

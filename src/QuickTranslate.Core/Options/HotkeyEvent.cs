@@ -1,3 +1,5 @@
+using QuickTranslate.Core.Geometry;
+
 namespace QuickTranslate.Core.Options;
 
 public readonly record struct HotkeyEvent(HotkeyEventType Type, DateTimeOffset Timestamp, TimeSpan? HoldDuration = null, bool IsHold = false);
@@ -17,6 +19,7 @@ public sealed class HotkeyHoldEventArgs : EventArgs
     public TimeSpan HoldDuration { get; }
     public DateTimeOffset Timestamp { get; }
     public int HotkeyId { get; }
+    public PhysicalPoint? ReleasePoint { get; init; }
 
     public HotkeyHoldEventArgs(HotkeyEventType type, HotkeyHoldPhase phase, TimeSpan holdDuration, DateTimeOffset timestamp, int hotkeyId)
     {
@@ -40,6 +43,7 @@ public sealed class KeyStateChangedEventArgs : EventArgs
     public KeyStatePhase Phase { get; }
     public TimeSpan? HoldDuration { get; }
     public DateTimeOffset Timestamp { get; }
+    public PhysicalPoint? ReleasePoint { get; init; }
 
     public KeyStateChangedEventArgs(int id, KeyStatePhase phase, TimeSpan? holdDuration, DateTimeOffset timestamp)
     {

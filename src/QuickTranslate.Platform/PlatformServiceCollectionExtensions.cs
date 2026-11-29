@@ -9,7 +9,9 @@ public static class PlatformServiceCollectionExtensions
 {
     public static IServiceCollection AddPlatform(this IServiceCollection services)
     {
-        services.AddSingleton<IGlobalHotkeyService, GlobalHotkeyService>();
+        services.AddSingleton<GlobalHotkeyService>();
+        services.AddSingleton<IGlobalHotkeyService>(sp => sp.GetRequiredService<GlobalHotkeyService>());
+        services.AddSingleton<IPointerPressSource>(sp => sp.GetRequiredService<GlobalHotkeyService>());
         services.AddSingleton<ICursorService, CursorService>();
         services.AddSingleton<IMonitorService, MonitorService>();
         services.AddSingleton<IDpiMapper, DpiMapper>();

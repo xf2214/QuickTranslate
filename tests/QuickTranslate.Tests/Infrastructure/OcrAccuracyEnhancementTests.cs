@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using Microsoft.ML.OnnxRuntime.Tensors;
 using QuickTranslate.Core.Geometry;
 using QuickTranslate.Core.Ocr;
 using QuickTranslate.Infrastructure.Ocr;
@@ -188,6 +189,37 @@ public class OcrAccuracyEnhancementTests
         var boxes = PaddleOcrV6Engine.DbPostprocess(map, w, h, w, h, 1f, 1f, w, h);
 
         Assert.Equal(2, boxes.Count);
+    }
+
+    [Fact]
+    public void DbPostprocess_MultipleComponents_StaysWithinThreeMasksOfScratchSpace()
+    {
+        const int width = 800, height = 480;
+        var map = BuildPredMap(width, height, (20, 40, 150, 12, .9f), (400, 160, 180, 12, .9f));
+        var prediction = new DenseTensor<float>(map, new[] { 1, 1, height, width });
+        _ = PaddleOcrV6Engine.DbPostprocess(prediction, width, height, 1f, 1f, width, height);
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        var boxes = PaddleOcrV6Engine.DbPostprocess(prediction, width, height, 1f, 1f, width, height);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(2, boxes.Count);
+        // Three byte masks plus a small frontier and the resulting rectangles.
+        Assert.InRange(allocated, 0, 3L * width * height + 32_768);
+    }
+
+    [Fact]
+    public void DbPostprocess_SupportedTensorShapes_MapToTheSameScreenBox()
+    {
+        const int width = 90, height = 40;
+        var map = BuildPredMap(width, height, (20, 15, 16, 4, .9f));
+        var expected = Assert.Single(PaddleOcrV6Engine.DbPostprocess(map, width, height, width, height, 1, 1, width, height));
+        foreach (int[] shape in new int[][] { [height, width], [1, height, width], [1, 1, height, width] })
+        {
+            var prediction = new DenseTensor<float>(map, shape);
+            var actual = PaddleOcrV6Engine.DbPostprocess(prediction, width, height, 1, 1, width, height);
+            Assert.Equal(expected, Assert.Single(actual));
+        }
     }
 
     [Fact]

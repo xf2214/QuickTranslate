@@ -156,7 +156,7 @@ public class BlockRetryTests
         var settings = Options.Create(new AppSettings());
 
         var frameRegion1 = new PhysicalRect(0, 0, 1200, 720);
-        var frameRegion2 = new PhysicalRect(0, 0, 2160, 1296);
+        var frameRegion2 = new PhysicalRect(0, 0, 1680, 1008);
         int call = 0;
         selector.SelectFunc = (_, _, _) =>
         {
@@ -183,19 +183,12 @@ public class BlockRetryTests
 
         var coord = new BlockRetryCoordinator(capture, ocr, selector, monitors, settings);
 
-        var captureTask = coord.SelectBlockWithRetryAsync(
+        capture.QueuedFrames.Enqueue(CreateFrame(frameRegion1));
+        capture.QueuedFrames.Enqueue(CreateFrame(frameRegion2));
+        ocr.QueuedResults.Enqueue(CreateOcrResult(frameRegion1));
+        ocr.QueuedResults.Enqueue(CreateOcrResult(frameRegion2));
+        var (_, block, captures) = await coord.SelectBlockWithRetryAsync(
             new PhysicalPoint(600, 360), MonitorId.Empty, 96, 96, CancellationToken.None);
-
-        capture.CaptureAroundTcs.SetResult(CreateFrame(frameRegion1));
-        ocr.RecognizeTcs.SetResult(CreateOcrResult(frameRegion1));
-        await Task.Delay(10);
-
-        capture.CaptureAroundTcs = new TaskCompletionSource<ScreenFrame>();
-        ocr.RecognizeTcs = new TaskCompletionSource<OcrLayoutResult>();
-        capture.CaptureAroundTcs.SetResult(CreateFrame(frameRegion2));
-        ocr.RecognizeTcs.SetResult(CreateOcrResult(frameRegion2));
-
-        var (_, block, captures) = await captureTask;
 
         Assert.Equal(2, captures);
         Assert.Equal(2, capture.CaptureAroundCount);
@@ -300,17 +293,15 @@ public class BlockRetryTests
         var coord = new BlockRetryCoordinator(capture, ocr, selector, monitors, settings);
 
         // 预置结果：同帧三次（初始带 + 两次扩展） + 重抓帧一次
+        var frameRegion2 = new PhysicalRect(0, 0, 1680, 1008);
+        capture.QueuedFrames.Enqueue(CreateFrame(frameRegion1));
+        capture.QueuedFrames.Enqueue(CreateFrame(frameRegion2));
         ocr.QueuedResults.Enqueue(CreateOcrResult(frameRegion1));
         ocr.QueuedResults.Enqueue(CreateOcrResult(frameRegion1));
         ocr.QueuedResults.Enqueue(CreateOcrResult(frameRegion1));
-        ocr.QueuedResults.Enqueue(CreateOcrResult(new PhysicalRect(0, 0, 1680, 1008)));
-
-        var captureTask = coord.SelectBlockWithRetryAsync(
+        ocr.QueuedResults.Enqueue(CreateOcrResult(frameRegion2));
+        var (_, block, captures) = await coord.SelectBlockWithRetryAsync(
             new PhysicalPoint(600, 360), MonitorId.Empty, 96, 96, CancellationToken.None);
-
-        capture.CaptureAroundTcs.SetResult(CreateFrame(frameRegion1));
-
-        var (_, block, captures) = await captureTask;
 
         Assert.Equal(2, captures);              // 重抓一次
         Assert.Equal(4, ocr.RecognizeCount);    // 初始 + 两次同帧扩展 + 重抓帧

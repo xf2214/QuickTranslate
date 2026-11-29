@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Net.Sockets;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -82,14 +83,6 @@ internal sealed class SettingsInitializationService : IHostedService
                 // 日志器可能在 Load 完成前就已按默认值创建（Serilog 级别锁死 Information，
                 // 见 LoggerConfigurator 注释）。加载完成后把落盘的 Debug 开关同步到运行时。
                 LoggingSwitch.SetDebugEnabled(loaded.DebugLogging);
-
-                // 若配置与初始默认值不一致（如开启了 UseHardwareAcceleration），重建/初始化 OCR DirectML 会话，
-                // 修复冷启动时因引擎早于配置载入而使用默认值(false)导致 DML Holder 未创建的缺陷。
-                var ocrEngine = _sp.GetService<QuickTranslate.Infrastructure.Ocr.PaddleOcrV6Engine>();
-                if (ocrEngine != null)
-                {
-                    await ocrEngine.RebuildSessionsIfNeededAsync(cancellationToken).ConfigureAwait(false);
-                }
             }
         }
         catch (Exception ex)
@@ -106,7 +99,6 @@ public static class ServiceCollectionExtensions
     public static IServiceCollection AddInfrastructure(this IServiceCollection services, IConfiguration configuration)
     {
         services.AddSecretStore(configuration);
-        services.AddSingleton<IAppDataProvider, DefaultAppDataProvider>();
 
         // Eager-start LoadAsync without blocking Host.Build: see SettingsLoadState doc above.
         services.AddSingleton<SettingsLoadState>();
@@ -115,7 +107,9 @@ public static class ServiceCollectionExtensions
             var appDataProvider = sp.GetRequiredService<IAppDataProvider>();
             var appDataDir = appDataProvider.GetAppDataDirectory();
             var secretStore = sp.GetRequiredService<ISecretStore>();
-            var mgr = new SettingsManager(appDataDir, secretStore);
+            var qwenBaseAddress = sp.GetRequiredService<IOptions<QwenMtOptions>>().Value.BaseAddress;
+            var mgr = new SettingsManager(appDataDir, secretStore, qwenBaseAddress,
+                sp.GetRequiredService<ILogger<SettingsManager>>());
             var state = sp.GetRequiredService<SettingsLoadState>();
             state.LoadTask = mgr.LoadAsync();
             return mgr;
@@ -128,9 +122,8 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<SingleInstanceGuard>();
 
         // No sync-over-async: copy from SettingsLoadState.Loaded if already available; otherwise keep defaults.
-        // The HostedService patches the cached IOptions instance after await, so early resolves (Wire* during Build)
-        // see defaults briefly but are corrected before the first hotkey can fire (Host.StartAsync awaits the service).
-        // SettingsWindow is opened lazily via tray after Start, so it always sees the patched value.
+        // Host.StartAsync patches any IOptions instance already resolved by logging.
+        // The desktop resolves its interaction and network services after that point.
         services.AddSingleton<IConfigureOptions<AppSettings>>(sp =>
         {
             var state = sp.GetRequiredService<SettingsLoadState>();
@@ -192,7 +185,7 @@ public static class ServiceCollectionExtensions
         {
             var appDataProvider = sp.GetRequiredService<IAppDataProvider>();
             var logger = sp.GetRequiredService<ILogger<CacheCleanupService>>();
-            var l2Cache = sp.GetService<ITranslationL2Cache>();
+            var l2Cache = TryResolveL2Cache(sp, logger);
             var l1Cache = sp.GetService<ITranslationCache>();
             return new CacheCleanupService(appDataProvider, logger, l2Cache, l1Cache);
         });
@@ -221,33 +214,25 @@ public static class ServiceCollectionExtensions
     {
         services.AddOptions<QwenMtOptions>()
             .Bind(configuration.GetSection("Qwen"))
-            .ValidateDataAnnotations()
-            .PostConfigure<IOptions<AppSettings>>((opts, appSettings) =>
-            {
-                var resolvedKey = appSettings.Value.ResolvedApiKey;
-                if (!string.IsNullOrWhiteSpace(resolvedKey))
-                {
-                    opts.ApiKey = resolvedKey;
-                }
-            });
+            .ValidateDataAnnotations();
 
         // 自定义大模型（OpenAI 兼容）：配置实时读取 AppSettings 单例（设置窗口保存后立即生效），
         // 因此不经过 IOptions 快照。请求 URL 使用绝对地址，不依赖 HttpClient.BaseAddress。
         services.AddHttpClient<CustomOpenAiTranslationProvider>()
+            .RemoveAllLoggers()
             .ConfigurePrimaryHttpMessageHandler(sp => HttpProxyHelper.CreateHandler(sp.GetRequiredService<IOptions<AppSettings>>().Value));
 
         services.AddHttpClient<QwenMtTranslationProvider>((sp, client) =>
         {
             var opts = sp.GetRequiredService<IOptions<QwenMtOptions>>().Value;
-            if (!string.IsNullOrWhiteSpace(opts.BaseAddress))
-            {
-                client.BaseAddress = new Uri(opts.BaseAddress.EndsWith('/') ? opts.BaseAddress : opts.BaseAddress + "/");
-            }
             client.Timeout = opts.Timeout;
-        }).ConfigurePrimaryHttpMessageHandler(sp => HttpProxyHelper.CreateHandler(sp.GetRequiredService<IOptions<AppSettings>>().Value));
+        }).RemoveAllLoggers()
+            .ConfigurePrimaryHttpMessageHandler(sp => HttpProxyHelper.CreateHandler(sp.GetRequiredService<IOptions<AppSettings>>().Value));
 
         // ITranslationProvider = 分发器：按设置在自定义大模型 / Qwen-MT 之间路由
-        services.AddSingleton<ITranslationProvider, TranslationProviderDispatcher>();
+        services.AddSingleton<ITranslationProvider>(sp => new TranslationProviderDispatcher(
+            sp.GetRequiredService<IServiceScopeFactory>(), sp.GetRequiredService<IOptions<AppSettings>>(),
+            sp.GetRequiredService<ILogger<TranslationProviderDispatcher>>()));
 
         return services;
     }
@@ -315,6 +300,7 @@ public static class ServiceCollectionExtensions
 
     public static IServiceCollection AddOcrEngines(this IServiceCollection services)
     {
+        services.TryAddSingleton<ModelVersionVerifier>();
         // 词合理性检查器：ECDICT 词典背书，供 OCR 粘连词拆分（unfuse）做词汇佐证，
         // 防止正常单词被字距缝隙拦腰切断（如 commit→com|mit）。词典未注册（最小容器/
         // 测试）或为空时传 null → 拆分保持纯几何判定；词典为空时 TryLookup 返回 false
@@ -326,33 +312,30 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredService<IOptions<AppSettings>>(),
                 sp.GetRequiredService<IAppDataProvider>(),
                 sp.GetRequiredService<ILogger<PaddleOcrV6Engine>>(),
-                isPlausibleWord: dictionary is null ? null : dictionary.ContainsWord);
+                isPlausibleWord: dictionary is null ? null : dictionary.ContainsWord,
+                modelVerifier: sp.GetRequiredService<ModelVersionVerifier>());
         });
-        services.AddSingleton<MockOcrEngine>();
-
-        services.AddSingleton<IOcrEngine>(sp =>
-        {
-            var paddleEngine = sp.GetRequiredService<PaddleOcrV6Engine>();
-            var loggerFactory = sp.GetRequiredService<ILoggerFactory>();
-            var logger = loggerFactory.CreateLogger("QuickTranslate.Infrastructure.ServiceCollectionExtensions");
-
-            if (paddleEngine.IsAvailable)
-            {
-                return paddleEngine;
-            }
-
-            logger.LogWarning("PP-OCRv6 models not found, MockOcrEngine fallback.");
-            return sp.GetRequiredService<MockOcrEngine>();
-        });
+        services.AddSingleton<IOcrEngine>(sp => sp.GetRequiredService<PaddleOcrV6Engine>());
 
         return services;
     }
 
     public static IServiceCollection AddSecretStore(this IServiceCollection services, IConfiguration? config = null)
     {
+        var section = config?.GetSection("SecretStore");
+        bool useDefaultDirectory = string.IsNullOrWhiteSpace(section?[nameof(SecretStoreOptions.DataDirectory)]);
+        services.TryAddSingleton<IAppDataProvider, DefaultAppDataProvider>();
         services.AddOptions<SecretStoreOptions>();
-        if (config != null) services.Configure<SecretStoreOptions>(config.GetSection("SecretStore"));
-        services.AddSingleton<ISecretStore, DpapiCurrentUserSecretStore>();
+        if (section is not null) services.Configure<SecretStoreOptions>(section);
+        if (useDefaultDirectory)
+        {
+            services.AddOptions<SecretStoreOptions>().PostConfigure<IAppDataProvider>((options, appData) =>
+                options.DataDirectory = Path.Combine(appData.GetAppDataDirectory(), "secrets"));
+        }
+        services.AddSingleton<ISecretStore>(sp => new DpapiCurrentUserSecretStore(
+            sp.GetRequiredService<IOptions<SecretStoreOptions>>(),
+            useDefaultDirectory ? Path.Combine(AppContext.BaseDirectory, SecretStoreOptions.LegacyRelativeDirectory) : null,
+            sp.GetService<ILogger<DpapiCurrentUserSecretStore>>()));
         return services;
     }
 }
@@ -366,8 +349,9 @@ public static class HttpProxyHelper
         new SocketsHttpHandler
         {
             UseProxy = !settings.DisableSystemProxy,
-            // Providers are held for the application lifetime. Refresh pooled
-            // connections so gateway DNS changes do not require an app restart.
+            // A redirect could resend OCR text to a different endpoint.
+            AllowAutoRedirect = false,
+            // Refresh pooled connections so gateway DNS changes do not require an app restart.
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             // 直连时自行建连：AAAA 排在 A 之前且本机 IPv6 不可达时，
             // 默认按解析顺序连接会卡在 IPv6 上直到请求超时（云端 API 全部不可用）。

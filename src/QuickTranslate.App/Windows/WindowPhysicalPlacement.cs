@@ -42,6 +42,7 @@ public static class WindowPhysicalPlacement
     /// SelectionOverlayWindow.ApplyLayout 的 -2/+4 DIP 语义对齐），内部换算为物理像素。
     /// setDipSize=false 用于 SizeToContent 窗口：只写 DIP Left/Top，不固定 Width/Height，
     /// 物理尺寸由 SetWindowPos 提供初值后仍交由内容自适应。
+    /// showIfHidden=true 时，设置 WPF 初始布局后显示窗口，再应用最终物理位置。
     /// 返回物理 SetWindowPos 是否成功；失败时 DIP 属性路径仍生效（退化行为）。
     /// </summary>
     public static bool SetPhysicalBounds(
@@ -54,7 +55,8 @@ public static class WindowPhysicalPlacement
         bool setDipSize = true,
         PhysicalRect? monitorPhysicalBounds = null,
         double? monitorDipLeft = null,
-        double? monitorDipTop = null)
+        double? monitorDipTop = null,
+        bool showIfHidden = false)
     {
         ArgumentNullException.ThrowIfNull(window);
 
@@ -78,6 +80,12 @@ public static class WindowPhysicalPlacement
             }
         }
 
+        // Publish the target bounds before any WPF geometry write can trigger DpiChanged.
+        if (window is IPhysicalPlacementAware aware)
+        {
+            aware.SetPhysicalPlacement(physicalBounds, dpiX, dpiY, monitorPhysicalBounds, monitorDipLeft, monitorDipTop);
+        }
+
         // 1) DIP 属性先行：在提供 Monitor 物理边界信息时，DIP 映射按目标屏物理原点计算相对偏移：
         //    DipX = Monitor.DipLeft + (PhysicalX - Monitor.PhysicalLeft) * (96.0 / Monitor.DpiX)
         //    DipY = Monitor.DipTop + (PhysicalY - Monitor.PhysicalTop) * (96.0 / Monitor.DpiY)
@@ -92,13 +100,12 @@ public static class WindowPhysicalPlacement
             window.Height = h + 2 * padDip;
         }
 
-        // 记录弹窗物理定位上下文（供 WM_DPICHANGED 到达时以此权威几何重新收敛）
-        if (window is IPhysicalPlacementAware aware)
+        // 2) 如果需要显示，先完成 WPF Show 的定位，之后一次性应用权威物理坐标。
+        if (showIfHidden && !window.IsVisible)
         {
-            aware.SetPhysicalPlacement(physicalBounds, dpiX, dpiY, monitorPhysicalBounds, monitorDipLeft, monitorDipTop);
+            window.Show();
         }
 
-        // 2) 确保 HWND 存在（EnsureHandle 只创建不显示）
         var helper = new WindowInteropHelper(window);
         IntPtr hwnd = helper.Handle;
         if (hwnd == IntPtr.Zero)

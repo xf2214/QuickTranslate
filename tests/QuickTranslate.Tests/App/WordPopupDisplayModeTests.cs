@@ -61,7 +61,7 @@ public class WordPopupDisplayModeTests
             Assert.NotNull(txt);
             Assert.Equal(Visibility.Visible, metaRow!.Visibility);
             var fill = (SolidColorBrush)dot!.Fill;
-            Assert.Equal(Color.FromRgb(0x34, 0xC7, 0x59), fill.Color);
+            Assert.Equal(Color.FromRgb(0x17, 0x76, 0x53), fill.Color);
             Assert.Equal("词典", txt!.Text);
             // footer should be text mode
             var copy = (Button)w.FindName("CopyButton");
@@ -83,7 +83,7 @@ public class WordPopupDisplayModeTests
             var txt = (TextBlock)w.FindName("MetaText");
             Assert.Equal(Visibility.Visible, metaRow!.Visibility);
             var fill = (SolidColorBrush)dot!.Fill;
-            Assert.Equal(Color.FromRgb(0x00, 0x7A, 0xFF), fill.Color);
+            Assert.Equal(Color.FromRgb(0x24, 0x5D, 0xC1), fill.Color);
             Assert.Equal("缓存", txt!.Text);
             w.Close();
         });
@@ -102,9 +102,43 @@ public class WordPopupDisplayModeTests
             var txt = (TextBlock)w.FindName("MetaText");
             Assert.Equal(Visibility.Visible, metaRow!.Visibility);
             var fill = (SolidColorBrush)dot!.Fill;
-            Assert.Equal(Color.FromRgb(0x8E, 0x8E, 0x93), fill.Color);
+            Assert.Equal(Color.FromRgb(0x47, 0x5B, 0x75), fill.Color);
             Assert.Equal("在线", txt!.Text);
             w.Close();
+        });
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void OnlineDictionary_DisplaysPartsOfSpeech_AndClearsThemWhenReused(bool detailed, bool fromCache)
+    {
+        RunSta(() =>
+        {
+            var w = new WordPopupWindow();
+            try
+            {
+                w.ApplyDisplayMode(detailed);
+                w.ApplyContent(MakeSel("record"), MakeTrans(fromCache: fromCache, target: "n. 记录；档案\nv. 记下；录制"));
+
+                var definitions = (ItemsControl)w.FindName("DefinitionRows");
+                var translation = (TextBlock)w.FindName("TranslationText");
+                Assert.Equal(Visibility.Visible, definitions.Visibility);
+                Assert.Equal(Visibility.Collapsed, translation.Visibility);
+                Assert.Collection(definitions.Items.Cast<DictionaryLine>(),
+                    noun => { Assert.Equal("n.", noun.PosTag); Assert.Equal("记录；档案", noun.Body); },
+                    verb => { Assert.Equal("v.", verb.PosTag); Assert.Equal("记下；录制", verb.Body); });
+
+                w.ApplyContent(MakeSel("hello"), MakeTrans(target: "你好"));
+                Assert.Equal(Visibility.Collapsed, definitions.Visibility);
+                Assert.Empty(definitions.Items);
+                Assert.Equal(Visibility.Visible, translation.Visibility);
+                Assert.Equal("你好", translation.Text);
+            }
+            finally
+            {
+                w.Close();
+            }
         });
     }
 

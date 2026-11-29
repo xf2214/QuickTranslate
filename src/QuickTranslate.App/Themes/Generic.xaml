@@ -50,66 +50,46 @@
     <SolidColorBrush x:Key="Danger" Color="#FF3B30"/>
     <SolidColorBrush x:Key="DangerBg" Color="#FFEBEA"/>
 
-    <!-- 弹窗操作按钮（复制/朗读）：macOS 胶囊按钮，无边框、全圆角、半透明黑底；
-         hover/press 背景以 120ms 颜色渐变过渡，避免硬切换 -->
+    <SolidColorBrush x:Key="PopupText" Color="#14233B"/>
+    <SolidColorBrush x:Key="PopupSecondaryText" Color="#475B75"/>
+    <SolidColorBrush x:Key="PopupBorder" Color="#D7E2EF"/>
+    <SolidColorBrush x:Key="PopupSurface" Color="#F4F7FB"/>
+    <SolidColorBrush x:Key="PopupAccent" Color="#245DC1"/>
+    <SolidColorBrush x:Key="PopupAccentSurface" Color="#EAF2FF"/>
+
     <Style x:Key="PopupActionButton" TargetType="Button">
-        <Setter Property="Background" Value="#0F000000"/>
-        <Setter Property="Foreground" Value="#1C1C1E"/>
-        <Setter Property="BorderThickness" Value="0"/>
-        <Setter Property="FontSize" Value="12.5"/>
+        <Setter Property="Background" Value="{StaticResource PopupSurface}"/>
+        <Setter Property="Foreground" Value="{StaticResource PopupText}"/>
+        <Setter Property="BorderBrush" Value="Transparent"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="MinHeight" Value="28"/>
+        <Setter Property="Padding" Value="11,4"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="SnapsToDevicePixels" Value="True"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="B" CornerRadius="13"
+                    <Border x:Name="Surface"
+                            CornerRadius="6"
                             Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="1"
                             Padding="{TemplateBinding Padding}">
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Trigger.EnterActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <ColorAnimation Storyboard.TargetName="B"
-                                                        Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                        To="#1A000000" Duration="0:0:0.12"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.EnterActions>
-                            <Trigger.ExitActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <ColorAnimation Storyboard.TargetName="B"
-                                                        Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                        To="#0F000000" Duration="0:0:0.12"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.ExitActions>
+                            <Setter TargetName="Surface" Property="Background" Value="#E2EBF8"/>
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Trigger.EnterActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <ColorAnimation Storyboard.TargetName="B"
-                                                        Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                        To="#26000000" Duration="0:0:0.12"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.EnterActions>
-                            <Trigger.ExitActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <ColorAnimation Storyboard.TargetName="B"
-                                                        Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                        To="#1A000000" Duration="0:0:0.12"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.ExitActions>
+                            <Setter TargetName="Surface" Property="Background" Value="#D6E4F7"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Surface" Property="BorderBrush" Value="{StaticResource PopupAccent}"/>
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
-                            <Setter Property="Foreground" Value="#8E8E93"/>
+                            <Setter TargetName="Surface" Property="Opacity" Value="0.45"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -117,57 +97,24 @@
         </Setter>
     </Style>
 
-    <!-- 图标胶囊按钮（简洁模式页脚）：与 PopupActionButton 同模板，固定小尺寸放图标字形 -->
+    <Style x:Key="PopupCopyButton" TargetType="Button" BasedOn="{StaticResource PopupActionButton}">
+        <Setter Property="Background" Value="{StaticResource PopupAccentSurface}"/>
+        <Setter Property="Foreground" Value="{StaticResource PopupAccent}"/>
+    </Style>
+
     <Style x:Key="PopupIconActionButton" TargetType="Button" BasedOn="{StaticResource PopupActionButton}">
-        <Setter Property="Width" Value="34"/>
-        <Setter Property="Height" Value="26"/>
+        <Setter Property="Width" Value="32"/>
         <Setter Property="Padding" Value="0"/>
-        <Setter Property="FontSize" Value="12"/>
     </Style>
 
-    <!-- 弹窗关闭按钮：默认同胶囊按钮，悬停转红提示关闭（Apple 红系），120ms 渐变过渡 -->
+    <Style x:Key="PopupIconCopyButton" TargetType="Button" BasedOn="{StaticResource PopupIconActionButton}">
+        <Setter Property="Background" Value="{StaticResource PopupAccentSurface}"/>
+        <Setter Property="Foreground" Value="{StaticResource PopupAccent}"/>
+    </Style>
+
     <Style x:Key="PopupDismissButton" TargetType="Button" BasedOn="{StaticResource PopupActionButton}">
-        <Setter Property="Template">
-            <Setter.Value>
-                <ControlTemplate TargetType="Button">
-                    <Border x:Name="B" CornerRadius="13"
-                            Background="{TemplateBinding Background}"
-                            Padding="{TemplateBinding Padding}">
-                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                    </Border>
-                    <ControlTemplate.Triggers>
-                        <Trigger Property="IsMouseOver" Value="True">
-                            <Trigger.EnterActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <ColorAnimation Storyboard.TargetName="B"
-                                                        Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                        To="#1AFF3B30" Duration="0:0:0.12"/>
-                                        <ColorAnimation Storyboard.TargetProperty="(TextElement.Foreground).(SolidColorBrush.Color)"
-                                                        To="#FF3B30" Duration="0:0:0.12"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.EnterActions>
-                            <Trigger.ExitActions>
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <ColorAnimation Storyboard.TargetName="B"
-                                                        Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                        To="#0F000000" Duration="0:0:0.12"/>
-                                        <ColorAnimation Storyboard.TargetProperty="(TextElement.Foreground).(SolidColorBrush.Color)"
-                                                        To="#1C1C1E" Duration="0:0:0.12"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </Trigger.ExitActions>
-                        </Trigger>
-                        <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="B" Property="Background" Value="#33FF3B30"/>
-                            <Setter Property="Foreground" Value="#FF3B30"/>
-                        </Trigger>
-                    </ControlTemplate.Triggers>
-                </ControlTemplate>
-            </Setter.Value>
-        </Setter>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Foreground" Value="{StaticResource PopupSecondaryText}"/>
     </Style>
 
     <Style TargetType="{x:Type controls:HotkeyRecorder}">

@@ -7,6 +7,28 @@ namespace QuickTranslate.Tests.Translation;
 public class DictionaryStructuredViewTests
 {
     [Fact]
+    public void TryParseOnline_AcceptsCleanedLabelsAndPreservesUnlabeledLines()
+    {
+        var cleaned = TranslationDisplayFormatter.ForWord("译文：\r\n1. **N.**：记录\r\n- v. 录制\r\n（用于文档或音视频）", false);
+        var view = Assert.IsType<DictionaryStructuredView>(DictionaryStructuredView.TryParseOnline(cleaned));
+
+        Assert.Null(view.Phonetic);
+        Assert.Collection(view.Lines,
+            line => Assert.Equal(new DictionaryLine("n.", null, "记录", false), line),
+            line => Assert.Equal(new DictionaryLine("v.", null, "录制", false), line),
+            line => Assert.Equal(new DictionaryLine(null, null, "（用于文档或音视频）", false), line));
+    }
+
+    [Theory]
+    [InlineData("你好")]
+    [InlineData("e.g. an example")]
+    [InlineData("")]
+    public void TryParseOnline_AllowsPlainTextFallback(string displayText)
+    {
+        Assert.Null(DictionaryStructuredView.TryParseOnline(displayText));
+    }
+
+    [Fact]
     public void Parse_WithPhonetic_ExtractsPhoneticAndLines()
     {
         var raw = "[əˈpɒl]  n. 苹果\\n[医] 苹果";

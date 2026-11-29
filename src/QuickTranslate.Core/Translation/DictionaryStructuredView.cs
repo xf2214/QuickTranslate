@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 namespace QuickTranslate.Core.Translation;
 
 /// <summary>
-/// 词典结果的结构化视图：从 TargetText 解析出音标与逐行释义。
+/// 单词结果的结构化视图：从译文解析出音标与逐行释义。
 /// 只做展示层解析，不改动缓存/词典存储的原始字符串；零 WPF 依赖。
 /// </summary>
 public sealed class DictionaryStructuredView
@@ -15,6 +15,10 @@ public sealed class DictionaryStructuredView
     // 词性标签：行首小写字母+点+空格，如 n. / vt. / adj. / pron. 等
     private static readonly Regex PosTagRegex = new(
         @"^[a-z]+\.\s+", RegexOptions.Compiled);
+
+    private static readonly Regex OnlinePosTag = new(
+        @"^(?:[-*•]\s+|\d+[.)、]\s*)?(?<tag>n|v|vt|vi|adj|adv|pron|prep|conj|interj|det|num|art|aux|part|phr)\.(?:\s*[:：]\s*|\s+)(?<sense>.+)$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     // 领域标签：行首 [xx]，后面不跟两个以上空格（避免误匹配音标）
     private static readonly Regex DomainTagRegex = new(
@@ -69,7 +73,19 @@ public sealed class DictionaryStructuredView
             text = text[match.Length..];
         }
 
-        // 按行拆分、trim、去空行
+        return ParseDefinitions(text, phonetic, ParseLine);
+    }
+
+    /// <summary>从已格式化的在线译文中提取词性；自由格式的译文仍可作为纯文本展示。</summary>
+    public static DictionaryStructuredView? TryParseOnline(string displayText)
+    {
+        var view = ParseDefinitions(displayText, null, ParseOnlineLine);
+        return view.Lines.Any(line => line.PosTag is not null) ? view : null;
+    }
+
+    private static DictionaryStructuredView ParseDefinitions(
+        string text, string? phonetic, Func<string, DictionaryLine> parseLine)
+    {
         var rawLines = new List<string>();
         foreach (var raw in text.Split('\n'))
         {
@@ -87,7 +103,7 @@ public sealed class DictionaryStructuredView
         var lines = new List<DictionaryLine>(rawLines.Count + (isTruncated ? 1 : 0));
         foreach (var raw in rawLines)
         {
-            lines.Add(ParseLine(raw));
+            lines.Add(parseLine(raw));
         }
 
         if (isTruncated)
@@ -97,6 +113,14 @@ public sealed class DictionaryStructuredView
         }
 
         return new DictionaryStructuredView(phonetic, lines, isTruncated);
+    }
+
+    private static DictionaryLine ParseOnlineLine(string line)
+    {
+        var match = OnlinePosTag.Match(line);
+        return match.Success
+            ? new DictionaryLine(match.Groups["tag"].Value.ToLowerInvariant() + ".", null, match.Groups["sense"].Value.Trim(), false)
+            : new DictionaryLine(null, null, line, false);
     }
 
     private static DictionaryLine ParseLine(string line)

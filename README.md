@@ -103,6 +103,7 @@ QuickTranslate 的解法只有一步：**鼠标指上去，按一下。**
 
 ```powershell
 # 需要 Windows 10/11 x64 + .NET 10 SDK
+.\scripts\download-v6-final.ps1
 dotnet build QuickTranslate.sln
 dotnet run --project src/QuickTranslate.App
 ```
@@ -170,13 +171,15 @@ dotnet run --project src/QuickTranslate.App
 
 - 云端只接收识别后的**文本**，**绝不发送屏幕图像**
 
-- API Key 使用 DPAPI CurrentUser 加密，绝不明文写入任何文件/日志
+- API Key 按服务和 API 地址使用 DPAPI CurrentUser 加密保存。远程服务和有鉴权的服务须使用 HTTPS。升级后请在设置中为各服务重新输入一次旧版保存的 API Key。
 
 - 日志默认只含耗时、长度、错误码等非内容指标
 
 ### 模型资产
 
-默认模型为 **PP-OCRv6 medium**。`assets/models/version.json` 记录检测、识别与字典文件的 SHA-256，应用下载器完成后必须通过校验；方向分类器可选。缺失模型时仍会回退 Mock OCR，Mock 输出不可当成真实识别结果。源码环境下载：
+默认模型为 **PP-OCRv6 Small**。`assets/models/version.json` 指定检测、识别与字典文件的来源和 SHA-256。下载时会保留匹配的文件，校验完整模型后再替换原文件。方向分类器可选。模型缺失时，从发布包恢复文件或下载模型后重启应用。
+
+在源码目录运行：
 
 ```powershell
 .\scripts\download-v6-final.ps1
@@ -202,6 +205,14 @@ dotnet test tests/QuickTranslate.Engine.Tests/QuickTranslate.Engine.Tests.csproj
 Remove-Item Env:QUICKTRANSLATE_DISABLE_DEV_MODEL_PATHS -ErrorAction SilentlyContinue
 dotnet test QuickTranslate.sln -c Release --filter "Category=Model|FullyQualifiedName~RealOcrRecognitionTests"
 ```
+
+用同一套本地模型快速测量预览与最终选框：
+
+```powershell
+dotnet run --project benchmarks/QuickTranslate.Benchmarks -c Release -- fast
+```
+
+预览、单词最终选框和段落最终选框各自报告 P50、P95 和成功次数。测试使用合成画面和实际 OCR，不含系统热键、WPF 绘制或云端请求耗时。没有成功样本时显示 `N/A`。
 
 </details>
 

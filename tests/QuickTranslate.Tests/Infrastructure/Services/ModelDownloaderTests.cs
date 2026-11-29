@@ -11,7 +11,7 @@ namespace QuickTranslate.Tests.Infrastructure.Services;
 
 /// <summary>
 /// Network-free logic tests for ModelDownloader.
-/// Live HTTP paths (DownloadAsync/GetZipAsync/DownloadRawAsync) are intentionally NOT exercised;
+/// Live HTTP paths (DownloadAsync/HTTP transfer) are intentionally NOT exercised;
 /// they require HTTP mocking seams that do not exist (HttpClient is new'd inline).
 /// SKIPPED network aspects are documented at the end of this file.
 /// </summary>
@@ -50,16 +50,6 @@ public class ModelDownloaderTests : IDisposable
         Assert.True(Directory.Exists(expected));
     }
 
-    [Fact]
-    public void DefaultUrls_ContainsExpectedKeys()
-    {
-        Assert.True(ModelDownloader.DefaultUrls.ContainsKey("det.onnx"));
-        Assert.True(ModelDownloader.DefaultUrls.ContainsKey("rec.onnx"));
-        Assert.True(ModelDownloader.DefaultUrls.ContainsKey("cls.onnx"));
-        Assert.True(ModelDownloader.DefaultUrls.ContainsKey("ppocr_keys.txt"));
-        Assert.Equal(4, ModelDownloader.DefaultUrls.Count);
-    }
-
     // ---- GetFileExistsMap / AllModelFilesExist ----
     [Fact]
     public void GetFileExistsMap_AllMissing_ReturnsFalseForAll()
@@ -87,7 +77,7 @@ public class ModelDownloaderTests : IDisposable
     {
         var dl = CreateDownloader();
         Assert.False(dl.AllModelFilesExist());
-        foreach (var name in ModelDownloader.DefaultUrls.Keys)
+        foreach (var name in dl.GetFileExistsMap().Keys)
             File.WriteAllText(Path.Combine(dl.TargetDirectory, name), "content");
         Assert.True(dl.AllModelFilesExist());
         // The angle classifier is optional; det/rec/dictionary remain usable without it.
@@ -113,7 +103,7 @@ public class ModelDownloaderTests : IDisposable
         // No version.json, no models => AllModelFilesExist false => Verify returns false
         Assert.False(dl.VerifySha256());
         // Existence alone cannot establish integrity.
-        foreach (var name in ModelDownloader.DefaultUrls.Keys)
+        foreach (var name in dl.GetFileExistsMap().Keys)
             File.WriteAllText(Path.Combine(dl.TargetDirectory, name), "dummy");
         Assert.False(dl.VerifySha256());
     }
@@ -124,7 +114,7 @@ public class ModelDownloaderTests : IDisposable
         var dl = CreateDownloader();
         var versionJson = Path.Combine(dl.TargetDirectory, "version.json");
         File.WriteAllText(versionJson, "{}");
-        foreach (var name in ModelDownloader.DefaultUrls.Keys)
+        foreach (var name in dl.GetFileExistsMap().Keys)
             File.WriteAllText(Path.Combine(dl.TargetDirectory, name), "filecontent " + name);
         Assert.False(dl.VerifySha256());
     }
@@ -153,110 +143,6 @@ public class ModelDownloaderTests : IDisposable
 
         var verifying = new ModelDownloadProgress("verify", 4, 4, 0, null, 100);
         Assert.Equal("校验中", verifying.Stage);
-    }
-
-    // ---- ExtractLargestOnnx (private static) via reflection ----
-    static MethodInfo GetExtractMethod()
-    {
-        var m = typeof(ModelDownloader).GetMethod("ExtractLargestOnnx", BindingFlags.NonPublic | BindingFlags.Static);
-        if (m != null) return m;
-        // Fallback: enumerate (handles potential overload / trimming quirks)
-        return typeof(ModelDownloader).GetMethods(BindingFlags.NonPublic | BindingFlags.Static)
-            .First(x => x.Name == "ExtractLargestOnnx");
-    }
-
-    static bool InvokeExtract(string zipPath, string targetPath)
-    {
-        var m = GetExtractMethod();
-        return (bool)m.Invoke(null, new object[] { zipPath, targetPath })!;
-    }
-
-    [Fact]
-    public void ExtractLargestOnnx_NoOnnxEntry_ReturnsFalse()
-    {
-        var dl = CreateDownloader();
-        var zipPath = Path.Combine(_tempRoot, "noonnx.zip");
-        using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
-        {
-            var e = zip.CreateEntry("readme.txt");
-            using var w = new StreamWriter(e.Open());
-            w.Write("hello");
-        }
-        var target = Path.Combine(dl.TargetDirectory, "det.onnx");
-        Assert.False(InvokeExtract(zipPath, target));
-        Assert.False(File.Exists(target));
-    }
-
-    [Fact]
-    public void ExtractLargestOnnx_PicksLargestAndRequiresGT1MB()
-    {
-        var dl = CreateDownloader();
-        var zipPath = Path.Combine(_tempRoot, "multi.zip");
-        // Create two onnx entries: small (10 bytes) and large (1_100_000 bytes)
-        using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
-        {
-            var small = zip.CreateEntry("small.onnx");
-            using (var s = small.Open()) s.Write(new byte[10], 0, 10);
-            var large = zip.CreateEntry("nested/large.onnx");
-            // Write 1.1 MB of zeros
-            var big = new byte[1_100_000];
-            // Ensure content is not all zeros for realism but zeros compress still; ZipArchive will store
-            // Use random filler to avoid high compression making size check trivial? The method checks extracted file length >1_000_000
-            for (int i = 0; i < big.Length; i++) big[i] = (byte)(i % 256);
-            using (var s = large.Open()) s.Write(big, 0, big.Length);
-        }
-        var target = Path.Combine(dl.TargetDirectory, "rec.onnx");
-        var ok = InvokeExtract(zipPath, target);
-        Assert.True(ok);
-        Assert.True(File.Exists(target));
-        Assert.True(new FileInfo(target).Length > 1_000_000);
-    }
-
-    [Fact]
-    public void ExtractLargestOnnx_SmallOnnx_ReturnsFalse_DueToSizeThreshold()
-    {
-        var dl = CreateDownloader();
-        var zipPath = Path.Combine(_tempRoot, "small.zip");
-        using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
-        {
-            var e = zip.CreateEntry("model.onnx");
-            using var s = e.Open();
-            var tiny = new byte[500];
-            s.Write(tiny, 0, tiny.Length);
-        }
-        var target = Path.Combine(dl.TargetDirectory, "det.onnx");
-        var ok = InvokeExtract(zipPath, target);
-        Assert.False(ok);
-        // Still extracted but too small
-        if (File.Exists(target))
-            Assert.True(new FileInfo(target).Length <= 1_000_000);
-    }
-
-    [Fact]
-    public void ExtractLargestOnnx_CorruptZip_ReturnsFalse()
-    {
-        var dl = CreateDownloader();
-        var zipPath = Path.Combine(_tempRoot, "corrupt.zip");
-        File.WriteAllText(zipPath, "not a zip");
-        var target = Path.Combine(dl.TargetDirectory, "det.onnx");
-        Assert.False(InvokeExtract(zipPath, target));
-    }
-
-    [Fact]
-    public void ExtractLargestOnnx_CaseInsensitiveExtension()
-    {
-        var dl = CreateDownloader();
-        var zipPath = Path.Combine(_tempRoot, "upper.zip");
-        using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
-        {
-            var e = zip.CreateEntry("MODEL.ONNX");
-            var big = new byte[1_100_000];
-            for (int i = 0; i < big.Length; i++) big[i] = (byte)(i % 251);
-            using var s = e.Open();
-            s.Write(big, 0, big.Length);
-        }
-        var target = Path.Combine(dl.TargetDirectory, "det.onnx");
-        Assert.True(InvokeExtract(zipPath, target));
     }
 
     // ---- GenerateDictFromZipYml (private instance) via reflection ----
@@ -449,7 +335,7 @@ public class ModelDownloaderTests : IDisposable
     public void DestinationPaths_AreUnderTargetDirectory()
     {
         var dl = CreateDownloader();
-        foreach (var name in ModelDownloader.DefaultUrls.Keys)
+        foreach (var name in dl.GetFileExistsMap().Keys)
         {
             var expected = Path.Combine(dl.TargetDirectory, name);
             Assert.True(expected.StartsWith(dl.TargetDirectory, StringComparison.OrdinalIgnoreCase));
@@ -473,13 +359,5 @@ public class ModelDownloaderTests : IDisposable
     }
 
     // SKIPPED NETWORK ASPECTS (require HttpClient seam / live HTTP):
-    // - DownloadAsync overall orchestration with real HTTP (HttpClient is new'd inline, not injectable)
-    // - GetZipAsync download + zip-cache deduplication (same URL for det/rec/ppocr_keys)
-    // - DownloadRawAsync for cls.onnx
-    // - Progress reporting during streaming (bytes read / total)
-    // - CancellationToken propagation
-    // - OptionalFile handling (cls.onnx failure does not flip allOk)
-    // - TryCopyVersionJson copying from BaseDirectory/assets/models to TargetDirectory
-    // To cover these, ModelDownloader would need an IHttpClientFactory / HttpMessageHandler injection seam
-    // or a test-specific subclass overriding GetZipAsync/DownloadRawAsync.
+
 }

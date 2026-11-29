@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using QuickTranslate.Core.Geometry;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Platform.Hotkeys;
 using Xunit;
@@ -7,6 +8,59 @@ namespace QuickTranslate.Tests.Platform;
 
 public class HotkeyBrokerHoldTests
 {
+    [Fact]
+    public void Block_DisablingDragInLiveSettingsRestoresTap()
+    {
+        var service = new FakeGlobalHotkeyService();
+        using var broker = new DefaultHotkeyBroker(service, new FakeAppLifecycle(), NullLogger<DefaultHotkeyBroker>.Instance);
+        var settings = new AppSettings { EnableDragSelection = true };
+        broker.RegisterDefaultsFromSettings(settings);
+        settings.EnableDragSelection = false;
+        var taps = new List<HotkeyEventType>();
+        broker.HotkeyFired += (_, e) => taps.Add(e.Type);
+
+        service.RaiseKeyDown(DefaultHotkeyBroker.BlockId);
+        service.RaiseKeyUp(DefaultHotkeyBroker.BlockId);
+
+        Assert.Equal(HotkeyEventType.Block, Assert.Single(taps));
+    }
+
+    [Fact]
+    public void Block_HoldEnd_ForwardsPhysicalReleasePoint()
+    {
+        var service = new FakeGlobalHotkeyService();
+        using var broker = new DefaultHotkeyBroker(service, new FakeAppLifecycle(),
+            NullLogger<DefaultHotkeyBroker>.Instance) { EnableDragSelection = true };
+        PhysicalPoint? delivered = null;
+        broker.BlockHoldStateChanged += (_, e) =>
+        {
+            if (e.Phase == HotkeyHoldPhase.End) delivered = e.ReleasePoint;
+        };
+
+        var releasedAt = new PhysicalPoint(-50, 75);
+        service.RaiseKeyDown(DefaultHotkeyBroker.BlockId);
+        service.RaiseKeyUp(DefaultHotkeyBroker.BlockId, releasedAt);
+
+        Assert.Equal(releasedAt, delivered);
+    }
+
+    [Fact]
+    public void Block_TwoPhysicalTaps_BothFire()
+    {
+        var service = new FakeGlobalHotkeyService();
+        using var broker = new DefaultHotkeyBroker(service, new FakeAppLifecycle(),
+            NullLogger<DefaultHotkeyBroker>.Instance);
+        int taps = 0;
+        broker.HotkeyFired += (_, e) => { if (e.Type == HotkeyEventType.Block) taps++; };
+
+        service.RaiseKeyDown(DefaultHotkeyBroker.BlockId);
+        service.RaiseKeyUp(DefaultHotkeyBroker.BlockId);
+        service.RaiseKeyDown(DefaultHotkeyBroker.BlockId);
+        service.RaiseKeyUp(DefaultHotkeyBroker.BlockId);
+
+        Assert.Equal(2, taps);
+    }
+
     [Fact]
     public async Task Block_HoldOver400ms_FiresHoldStartThenHoldEnd()
     {

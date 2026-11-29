@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -13,16 +14,17 @@ using QuickTranslate.Core.Geometry;
 using QuickTranslate.Core.Ocr;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Infrastructure.AppData;
+using QuickTranslate.Infrastructure.Services;
 
 namespace QuickTranslate.Infrastructure.Ocr;
 
 public class PaddleOcrV6Engine : IOcrEngine, IDisposable
 {
     private readonly IOptions<AppSettings> _settings;
-    private readonly IAppDataProvider _appDataProvider;
     private readonly ILogger<PaddleOcrV6Engine> _logger;
-    private readonly bool _modelReady;
-    private readonly string? _modelsDirectory;
+    private readonly ModelVersionVerifier _modelVerifier;
+    private bool _dmlFailed;
+    private bool _cpuReady;
 
     // B 方案双 Holder：CPU 兜底常驻，DML 按开关创建。Word 强制 CPU，Block 按开关走 DML。
     private Lazy<Task<InferenceSessionsHolder>>? _cpuInitTask;
@@ -93,10 +95,18 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     private const int RecBandPaddingPx = 2;
 
     public string EngineName => "PP-OCRv6-ONNX";
-    public bool IsAvailable => _modelReady;
+    public bool IsAvailable => Volatile.Read(ref _cpuReady);
+    public bool HasCompletedInitialization
+    {
+        get
+        {
+            var current = _cpuInitTask;
+            return current is { IsValueCreated: true } && current.Value.IsCompleted;
+        }
+    }
 
     /// <summary>当前生效的 ONNX Execution Provider：DML 或 CPU，供 UI/日志可观测。</summary>
-    public string ActiveExecutionProvider => _activeExecutionProvider;
+    public string ActiveExecutionProvider => Volatile.Read(ref _activeExecutionProvider);
 
     // 小图阈值：面积 &lt; 320*320 时 DML 调度/拷贝开销可能超过收益，Word 强制走 CPU。
     // B 方案分流点：RecognizeAsync 入口按输入面积与焦点带高度决定走 CPU 还是 DML。
@@ -115,95 +125,21 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         IOptions<AppSettings> settings,
         IAppDataProvider appDataProvider,
         ILogger<PaddleOcrV6Engine> logger,
-        Func<string, bool>? isPlausibleWord = null)
+        Func<string, bool>? isPlausibleWord = null,
+        ModelVersionVerifier? modelVerifier = null)
     {
         _settings = settings;
-        _appDataProvider = appDataProvider;
         _logger = logger;
         _isPlausibleWord = isPlausibleWord;
+        _modelVerifier = modelVerifier ?? new ModelVersionVerifier(appDataProvider, logger: Microsoft.Extensions.Logging.Abstractions.NullLogger<ModelVersionVerifier>.Instance);
 
-        var candidateDirs = new List<string>
+        _cpuInitTask = new Lazy<Task<InferenceSessionsHolder>>(
+            () => InitializeSessionsAsync(useDml: false, generation: 0));
+        if (_settings.Value.UseHardwareAcceleration)
         {
-            Path.Combine(_appDataProvider.GetAppDataDirectory(), "models"),
-            Path.Combine(AppContext.BaseDirectory, "assets", "models"),
-        };
-
-        // 开发辅助：从当前进程目录向上定位仓库根（以 QuickTranslate.sln 为标记），
-        // 加载仓库内 assets/models，避免每次发布时复制模型；不再硬编码某台机器的绝对路径。
-        // 测试 / CI 等无头环境可设置 QUICKTRANSLATE_DISABLE_DEV_MODEL_PATHS=1
-        // 跳过仓库开发路径，确保 MissingModels 等测试的行为可预测。
-        const string disableDevEnv = "QUICKTRANSLATE_DISABLE_DEV_MODEL_PATHS";
-        var skipDevPaths = Environment.GetEnvironmentVariable(disableDevEnv);
-        if (!string.Equals(skipDevPaths, "1", StringComparison.Ordinal))
-        {
-            var repoModelsDir = TryGetRepoModelsDirectory();
-            if (repoModelsDir != null)
-            {
-                candidateDirs.Add(repoModelsDir);
-            }
+            _dmlInitTask = new Lazy<Task<InferenceSessionsHolder>>(
+                () => InitializeSessionsAsync(useDml: true, generation: 0));
         }
-
-        foreach (var dir in candidateDirs)
-        {
-            if (CheckModelFiles(dir))
-            {
-                _modelsDirectory = dir;
-                _modelReady = true;
-                _logger.LogInformation("PP-OCRv6 models found in {ModelDir}", dir);
-                break;
-            }
-
-            // 详细 Debug 级日志：列出每个候选路径的命中情况及缺失文件，便于用户在 DebugLogging 打开时快速定位
-            if (_logger.IsEnabled(LogLevel.Debug))
-            {
-                if (!Directory.Exists(dir))
-                {
-                    _logger.LogDebug("PP-OCRv6 model dir {Dir} skipped: directory does not exist", dir);
-                }
-                else
-                {
-                    var required = new[] { "det.onnx", "rec.onnx", "ppocr_keys.txt" };
-                    var missing = required.Where(f => !File.Exists(Path.Combine(dir, f))).ToList();
-                    _logger.LogDebug("PP-OCRv6 model dir {Dir} skipped: missing files = {Missing}", dir,
-                        missing.Count == 0 ? "(none)" : string.Join(", ", missing));
-                }
-            }
-        }
-
-        if (!_modelReady)
-        {
-            _logger.LogWarning(
-                "PP-OCRv6 models missing. Please place det.onnx/cls.onnx/rec.onnx/ppocr_keys.txt under assets/models or %APPDATA%/QuickTranslate/models");
-        }
-
-        if (_modelReady)
-        {
-            _cpuInitTask = new Lazy<Task<InferenceSessionsHolder>>(() => InitializeSessionsAsync(useDml: false, generation: 0),
-                LazyThreadSafetyMode.ExecutionAndPublication);
-            if (_settings.Value.UseHardwareAcceleration)
-            {
-                _dmlInitTask = new Lazy<Task<InferenceSessionsHolder>>(() => InitializeSessionsAsync(useDml: true, generation: 0),
-                    LazyThreadSafetyMode.ExecutionAndPublication);
-            }
-        }
-    }
-
-    // 从 AppContext.BaseDirectory 向上最多 8 层查找仓库根（以 QuickTranslate.sln 为标记），
-    // 命中则返回仓库内 assets/models 目录；未命中（如发布到仓库外的自包含部署）返回 null。
-    private static string? TryGetRepoModelsDirectory()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        for (var depth = 0; dir != null && depth < 8; depth++)
-        {
-            if (File.Exists(Path.Combine(dir.FullName, "QuickTranslate.sln")))
-            {
-                return Path.Combine(dir.FullName, "assets", "models");
-            }
-
-            dir = dir.Parent;
-        }
-
-        return null;
     }
 
     private bool TryGetDetCache(Bitmap bitmap, PhysicalRect crop, out List<PhysicalRect>? boxes)
@@ -321,14 +257,6 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         return new PhysicalRect(0, top, frame.Bitmap.Width, bottom - top);
     }
 
-    private static bool CheckModelFiles(string dir)
-    {
-        if (!Directory.Exists(dir)) return false;
-        // det.onnx, rec.onnx, ppocr_keys.txt are required; cls.onnx is optional (angle classification skipped if missing)
-        var required = new[] { "det.onnx", "rec.onnx", "ppocr_keys.txt" };
-        return required.All(f => File.Exists(Path.Combine(dir, f)));
-    }
-
     // B 方案：Word 强制 CPU，Block 按开关走 DML。启发式：
     // - 面积 < SmallImageThresholdArea (102400) 视为 Word → CPU
     // - focusBand 高度 ≤ 80 视为 Word → CPU（Word 带 ~60，Block 带 ~1200 或 null）
@@ -336,7 +264,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     internal bool ShouldUseGpu(ScreenFrame frame, PhysicalRect? focusBand)
     {
         if (!_settings.Value.UseHardwareAcceleration) return false;
-        if (_dmlInitTask == null) return false;
+        if (_dmlInitTask == null || _dmlFailed) return false;
         long area = (long)frame.Bitmap.Width * frame.Bitmap.Height;
         if (area < SmallImageThresholdArea) return false;
         if (focusBand.HasValue && focusBand.Value.Height <= WordFocusBandHeightThreshold) return false;
@@ -346,7 +274,14 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     private async Task<InferenceSessionsHolder> GetCpuHolderAsync(CancellationToken ct)
     {
         var task = _cpuInitTask ?? throw OcrException.ModelLoadFailed("CPU holder not initialized");
-        return await task.Value.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await task.Value.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not OcrException)
+        {
+            throw OcrException.ModelLoadFailed(ex.Message, ex);
+        }
     }
 
     private async Task<InferenceSessionsHolder?> TryGetDmlHolderAsync(CancellationToken ct)
@@ -369,17 +304,16 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
 
     private async Task<InferenceSessionsHolder> InitializeSessionsAsync(bool useDml, int generation)
     {
-        await Task.Yield();
-
+        var modelsDirectory = await _modelVerifier.VerifyAsync().ConfigureAwait(false);
         var holder = new InferenceSessionsHolder();
 
         try
         {
-            if (_modelsDirectory != null)
+            if (modelsDirectory != null)
             {
-                var detPath = Path.Combine(_modelsDirectory, "det.onnx");
-                var clsPath = Path.Combine(_modelsDirectory, "cls.onnx");
-                var recPath = Path.Combine(_modelsDirectory, "rec.onnx");
+                var detPath = Path.Combine(modelsDirectory, "det.onnx");
+                var clsPath = Path.Combine(modelsDirectory, "cls.onnx");
+                var recPath = Path.Combine(modelsDirectory, "rec.onnx");
 
                 if (useDml)
                 {
@@ -431,7 +365,6 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                             holder.RecSession = recTask.IsCompletedSuccessfully ? recTask.Result : null;
                             holder.ClsSession = clsTask.IsCompletedSuccessfully ? clsTask.Result : null;
                         }
-                        PublishProvider(generation, "DML");
                         _logger.LogInformation("OCR DML holder created (device_id=0 primary adapter)");
                     }
                     catch (Exception dmlEx)
@@ -503,54 +436,41 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                     }
                 }
 
-                // 字典校验 18710：仅在任意 RecSession 成功创建后执行
                 if (holder.RecSession != null)
                 {
-                    var dictPath = Path.Combine(_modelsDirectory, "ppocr_keys.txt");
-                    if (File.Exists(dictPath))
+                    var lines = await File.ReadAllLinesAsync(Path.Combine(modelsDirectory, "ppocr_keys.txt")).ConfigureAwait(false);
+                    holder.CharDictionary = BuildCharDictionary(lines);
+                    var dimensions = holder.RecSession.OutputMetadata.Values.First().Dimensions;
+                    if (dimensions.Length > 0 && dimensions[^1] > 0 && dimensions[^1] != holder.CharDictionary.Length)
                     {
-                        try
+                        throw OcrException.ModelLoadFailed("OCR 字典与识别模型不匹配，请重新安装同一版本的模型文件。");
+                    }
+                    if (holder.CharDictionary.Length <= 2)
+                        throw OcrException.ModelLoadFailed("OCR character dictionary is empty.");
+                    if (useDml) PublishProvider(generation, "DML");
+                    else
+                    {
+                        lock (_sessionRebuildLock)
                         {
-                            var lines = await File.ReadAllLinesAsync(dictPath);
-                            holder.CharDictionary = BuildCharDictionary(lines);
-                            try
-                            {
-                                var outMeta = holder.RecSession.OutputMetadata.Values.First();
-                                var dims = outMeta.Dimensions;
-                                int classCount = dims != null && dims.Length > 0 ? dims[dims.Length - 1] : -1;
-                                if (classCount > 0 && classCount != holder.CharDictionary.Length)
-                                {
-                                    _logger.LogWarning(
-                                        "OCR dictionary/model mismatch: dict labels={DictLen} but rec output classes={ClassCount}. " +
-                                        "Recognition will be garbage. ppocr_keys.txt must match the rec.onnx model ({ModelDir}).",
-                                        holder.CharDictionary.Length, classCount, _modelsDirectory);
-                                }
-                                else if (classCount > 0)
-                                {
-                                    _logger.LogInformation(
-                                        "OCR dictionary OK: {DictLen} labels = rec output classes {ClassCount}",
-                                        holder.CharDictionary.Length, classCount);
-                                }
-                            }
-                            catch (Exception metaEx)
-                            {
-                                _logger.LogDebug(metaEx, "Could not read rec output metadata for dictionary size check");
-                            }
-                        }
-                        catch (Exception dictEx)
-                        {
-                            _logger.LogWarning(dictEx, "Failed to load ppocr_keys.txt");
+                            if (generation == _sessionGeneration && !_disposed)
+                                Volatile.Write(ref _cpuReady, true);
                         }
                     }
                 }
             }
+        }
+        catch
+        {
+            DisposeSessions(holder);
+            throw;
         }
         finally
         {
             bool raiseCreated;
             lock (_sessionRebuildLock)
             {
-                raiseCreated = generation == _sessionGeneration && !_disposed && !_sessionCreatedRaised;
+                raiseCreated = holder.DetSession != null && holder.RecSession != null &&
+                    holder.CharDictionary.Length > 2 && generation == _sessionGeneration && !_disposed && !_sessionCreatedRaised;
                 if (raiseCreated) _sessionCreatedRaised = true;
             }
             if (raiseCreated)
@@ -575,7 +495,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
 
     private async Task RebuildSessionsCoreAsync(CancellationToken ct)
     {
-        if (!_modelReady || _disposed) return;
+        if (_disposed || await _modelVerifier.VerifyAsync(ct).ConfigureAwait(false) == null) return;
         Lazy<Task<InferenceSessionsHolder>>? oldCpu;
         Lazy<Task<InferenceSessionsHolder>>? oldDml;
         lock (_sessionRebuildLock)
@@ -591,13 +511,14 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             {
                 _dmlInitTask = new Lazy<Task<InferenceSessionsHolder>>(() => InitializeSessionsAsync(useDml: true, generation),
                     LazyThreadSafetyMode.ExecutionAndPublication);
-                _activeExecutionProvider = "DML";
             }
             else
             {
                 _dmlInitTask = null;
-                _activeExecutionProvider = "CPU";
             }
+            _activeExecutionProvider = "CPU";
+            _dmlFailed = false;
+            Volatile.Write(ref _cpuReady, false);
             _sessionCreatedRaised = false;
         }
         DisposeLazy(oldCpu);
@@ -636,9 +557,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     {
         bool wantsDml = _settings.Value.UseHardwareAcceleration;
         bool hasDml = _dmlInitTask != null;
-        bool isDml = string.Equals(_activeExecutionProvider, "DML", StringComparison.OrdinalIgnoreCase);
-        // 需要重建：开关与当前 DML 存在性不一致，或 ActiveProvider 与开关不一致
-        if (wantsDml == hasDml && wantsDml == isDml && _cpuInitTask != null && _cpuInitTask.IsValueCreated) return Task.CompletedTask;
+        if (wantsDml == hasDml) return Task.CompletedTask;
         return RebuildSessionsAsync(ct);
     }
 
@@ -677,7 +596,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
 
     private async Task WarmUpCoreAsync(CancellationToken ct)
     {
-        if (!_modelReady || _cpuInitTask == null) return;
+        if (await _modelVerifier.VerifyAsync(ct).ConfigureAwait(false) == null || _cpuInitTask == null) return;
 
         try
         {
@@ -719,12 +638,19 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     public Task<OcrLayoutResult> RecognizeAsync(ScreenFrame frame, CancellationToken ct = default, bool forceCpu = false)
         => RecognizeAsync(frame, null, ct, forceCpu);
 
-    public async Task<OcrLayoutResult> RecognizeAsync(ScreenFrame frame, PhysicalRect? focusBand, CancellationToken ct = default, bool forceCpu = false)
+    public Task<OcrLayoutResult> RecognizeAsync(ScreenFrame frame, PhysicalRect? focusBand, CancellationToken ct = default, bool forceCpu = false)
+        => RecognizeWithGateAsync(frame, focusBand, forceCpu, explicitRectangle: false, ct);
+
+    public Task<OcrLayoutResult> RecognizeSelectionAsync(ScreenFrame frame, CancellationToken ct = default)
+        => RecognizeWithGateAsync(frame, null, forceCpu: false, explicitRectangle: true, ct);
+
+    private async Task<OcrLayoutResult> RecognizeWithGateAsync(ScreenFrame frame, PhysicalRect? focusBand,
+        bool forceCpu, bool explicitRectangle, CancellationToken ct)
     {
         try
         {
             using var lease = await _operationGate.EnterAsync(ct).ConfigureAwait(false);
-            return await RecognizeCoreAsync(frame, focusBand, forceCpu, ct).ConfigureAwait(false);
+            return await RecognizeCoreAsync(frame, focusBand, forceCpu, explicitRectangle, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException oce)
         {
@@ -732,62 +658,32 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         }
     }
 
-    private async Task<OcrLayoutResult> RecognizeCoreAsync(ScreenFrame frame, PhysicalRect? focusBand, bool forceCpu, CancellationToken ct)
+    private async Task<OcrLayoutResult> RecognizeCoreAsync(ScreenFrame frame, PhysicalRect? focusBand,
+        bool forceCpu, bool explicitRectangle, CancellationToken ct)
     {
+        bool attemptedDml = false;
         try
         {
-            if (!_modelReady)
+            if (await _modelVerifier.VerifyAsync(ct).ConfigureAwait(false) == null)
+                throw OcrException.ModelLoadFailed("OCR models are missing or failed integrity verification. Reinstall the complete model assets and restart QuickTranslate.");
+
+            InferenceSessionsHolder? holder = null;
+            if (!forceCpu && ShouldUseGpu(frame, focusBand))
             {
-                throw OcrException.ModelLoadFailed(
-                    "PP-OCRv6 models missing. Please place det.onnx/cls.onnx/rec.onnx/ppocr_keys.txt under assets/models or %APPDATA%/QuickTranslate/models");
+                holder = await TryGetDmlHolderAsync(ct).ConfigureAwait(false);
+                attemptedDml = holder != null;
             }
+            holder ??= await GetCpuHolderAsync(ct).ConfigureAwait(false);
+
+            if (holder.DetSession == null || holder.RecSession == null || holder.CharDictionary.Length <= 2)
+                throw OcrException.ModelLoadFailed("ONNX sessions or OCR dictionary failed to load. Reinstall the complete model assets.");
+
+            _logger.LogDebug("OCR recognition using {Provider} (forceCpu={ForceCpu})", attemptedDml ? "DML" : "CPU", forceCpu);
 
             var sw = Stopwatch.StartNew();
-
-            // 分流：forceCpu==true 时单词链路恒走 CPU，跳过 TryGetDmlHolderAsync 与 ShouldUseGpu 启发式，
-            // 即使 UseHardwareAcceleration=true、高DPI、重试扩大后大面积也不进 DML。
-            bool preferGpu = !forceCpu && ShouldUseGpu(frame, focusBand);
-            InferenceSessionsHolder? holder = null;
-            string holderEp = "CPU";
-            if (forceCpu)
-            {
-                holder = await GetCpuHolderAsync(ct).ConfigureAwait(false);
-                holderEp = "CPU(forceCpu)";
-            }
-            else if (preferGpu)
-            {
-                var dmlHolder = await TryGetDmlHolderAsync(ct).ConfigureAwait(false);
-                if (dmlHolder != null)
-                {
-                    holder = dmlHolder;
-                    holderEp = "DML";
-                }
-                else
-                {
-                    // DML 不可用回退 CPU
-                    holder = await GetCpuHolderAsync(ct).ConfigureAwait(false);
-                    holderEp = "CPU(fallback)";
-                }
-            }
-            else
-            {
-                holder = await GetCpuHolderAsync(ct).ConfigureAwait(false);
-                holderEp = "CPU";
-            }
-
-            if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("OCR Recognize routing: forceCpu={ForceCpu} preferGpu={Prefer} -> {Ep} focusBand={Band} area={Area}",
-                    forceCpu, preferGpu, holderEp, focusBand?.ToString() ?? "null", (long)frame.Bitmap.Width * frame.Bitmap.Height);
-
-            if (holder == null || holder.DetSession == null || holder.RecSession == null)
-            {
-                throw OcrException.ModelLoadFailed("ONNX sessions (det/rec) not initialized");
-            }
-
             ct.ThrowIfCancellationRequested();
 
             // ===== PREPROCESS + DETECTOR（同帧缓存命中时跳过） =====
-            var preprocessStart = sw.Elapsed;
             TimeSpan preprocess = TimeSpan.Zero;
             TimeSpan detectorElapsed = TimeSpan.Zero;
             TimeSpan postprocessAccum = TimeSpan.Zero;
@@ -795,57 +691,76 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             // 有焦点带时只在「带 ± 20% 帧高」区域跑 det，降低大帧 det 输入面积；
             // 盒子统一平移到帧局部坐标，后续管线不感知裁剪。
             var detCrop = ComputeDetCrop(frame, focusBand);
-            bool detCacheHit = TryGetDetCache(frame.Bitmap, detCrop, out var cachedBoxes);
-            LastDetCacheHit = detCacheHit;
-            if (detCacheHit)
+            bool useDetectionRegions = explicitRectangle && SelectionDetectionRegions.UsesRegions(frame.Bitmap.Width, frame.Bitmap.Height);
+            LastDetCacheHit = false;
+            if (useDetectionRegions)
             {
+                var planStart = sw.Elapsed;
+                var regions = SelectionDetectionRegions.Plan(frame.Bitmap, ct);
+                preprocess += sw.Elapsed - planStart;
+                var detections = new List<SelectionDetectionRegions.Detection>();
+                foreach (var region in regions)
+                {
+                    foreach (var box in DetectRegion(region))
+                        detections.Add(new SelectionDetectionRegions.Detection(region, box));
+                }
+
+                var mergeStart = sw.Elapsed;
+                detBoxes = SelectionDetectionRegions.MergeDetections(detections, ct);
+                postprocessAccum += sw.Elapsed - mergeStart;
+            }
+            else if (TryGetDetCache(frame.Bitmap, detCrop, out var cachedBoxes))
+            {
+                LastDetCacheHit = true;
                 detBoxes = cachedBoxes!;
                 if (_logger.IsEnabled(LogLevel.Debug))
                     _logger.LogDebug("DetCache: hit, reused {Count} det boxes for same frame", detBoxes.Count);
             }
             else
             {
-                bool cropped = detCrop.X != 0 || detCrop.Y != 0 ||
-                               detCrop.Width != frame.Bitmap.Width || detCrop.Height != frame.Bitmap.Height;
-                Bitmap? cropBmp = cropped ? CropBitmap(frame.Bitmap, detCrop) : null;
+                detBoxes = DetectRegion(detCrop);
+                SetDetCache(frame.Bitmap, detCrop, detBoxes);
+            }
+
+            List<PhysicalRect> DetectRegion(PhysicalRect region)
+            {
+                ct.ThrowIfCancellationRequested();
+                var preprocessStart = sw.Elapsed;
+                bool cropped = region.X != 0 || region.Y != 0 ||
+                               region.Width != frame.Bitmap.Width || region.Height != frame.Bitmap.Height;
+                using var cropBmp = cropped
+                    ? CropBitmap(frame.Bitmap, region) ?? throw OcrException.InferenceFailed("Invalid OCR detection region")
+                    : null;
                 var detSource = cropBmp ?? frame.Bitmap;
-                float[]? pooledDetInput = null;
+                var (detInput, detScaleW, detScaleH, detInputW, detInputH) = PreprocessDet(detSource);
+                preprocess += sw.Elapsed - preprocessStart;
                 try
                 {
-                    var (detInput, detScaleW, detScaleH, detInputW, detInputH) = PreprocessDet(detSource);
-                    pooledDetInput = detInput;
-                    preprocess = sw.Elapsed - preprocessStart;
-
+                    ct.ThrowIfCancellationRequested();
+                    var detectorStart = sw.Elapsed;
+                    using var outputs = RunDetectorInference(holder.DetSession, detInput, detInputW, detInputH);
+                    detectorElapsed += sw.Elapsed - detectorStart;
                     ct.ThrowIfCancellationRequested();
 
-                    // Detector 仅计 Session.Run，避免 DbPostprocess/CloseMask 计入指标失真
-                    var detectorStart = sw.Elapsed;
-                    var (predMap, outW, outH) = RunDetectorInference(holder.DetSession, detInput, detInputW, detInputH);
-                    detectorElapsed = sw.Elapsed - detectorStart;
-
                     var dbStart = sw.Elapsed;
-                    detBoxes = DbPostprocess(predMap, outW, outH, detInputW, detInputH, detScaleW, detScaleH,
+                    var boxes = DbPostprocess(outputs.First().AsTensor<float>(), detInputW, detInputH, detScaleW, detScaleH,
                         detSource.Width, detSource.Height);
-                    postprocessAccum += sw.Elapsed - dbStart;
 
-                    // 裁剪区内的盒子平移回帧局部坐标（全帧时起点为 0，等价无操作）
                     if (cropped)
                     {
-                        for (int i = 0; i < detBoxes.Count; i++)
+                        for (int i = 0; i < boxes.Count; i++)
                         {
-                            var b = detBoxes[i];
-                            detBoxes[i] = new PhysicalRect(b.X + detCrop.X, b.Y + detCrop.Y, b.Width, b.Height);
+                            var box = boxes[i];
+                            boxes[i] = new PhysicalRect(box.X + region.X, box.Y + region.Y, box.Width, box.Height);
                         }
                     }
 
-                    SetDetCache(frame.Bitmap, detCrop, detBoxes);
+                    postprocessAccum += sw.Elapsed - dbStart;
+                    return boxes;
                 }
                 finally
                 {
-                    // [池化] chw 归还：RunDetector 已返回（其内部 using 已释放 outputs，
-                    // NamedOnnxValue/DenseTensor 局部变量随方法返回死亡），数组再无引用。
-                    if (pooledDetInput != null) ArrayPool<float>.Shared.Return(pooledDetInput);
-                    cropBmp?.Dispose();
+                    ArrayPool<float>.Shared.Return(detInput);
                 }
             }
 
@@ -875,22 +790,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             // 串行执行：ORT 单次推理已用满 CPU 核（AppendExecutionProvider_CPU 默认 intra-op），
             // 低核数机器上多行并行反而因线程超订导致 RecognizerMs 恶化 3-4 倍（实测 8-16s）。
             // 提速改由焦点带过滤（减少行数）承担。
-            // 裁剪在主线程顺序完成（System.Drawing.Bitmap 非线程安全）。
-            var lineBmps = new Bitmap?[detBoxes.Count];
             var recCacheHits = 0;
-            for (int i = 0; i < detBoxes.Count; i++)
-            {
-                // 行级缓存命中 → 跳过该行裁剪，rec 循环里直接取缓存结果
-                if (TryGetRecLineCache(frame.Bitmap, frame.Region, detBoxes[i], out _))
-                {
-                    recCacheHits++;
-                    continue;
-                }
-                lineBmps[i] = CropBitmap(frame.Bitmap, detBoxes[i]);
-            }
-            LastRecCacheHits = recCacheHits;
-            if (recCacheHits > 0 && _logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("RecCache: {Hits}/{Total} lines reused from same-frame line cache", recCacheHits, detBoxes.Count);
 
             // RecBox = 词框/行框坐标系实际对应的框（原 det 框或主墨水带裁剪后的子框，
             // 帧局部坐标）；词框坐标由它平移而来，组装 OcrLine 时必须用它而非原 det 框。
@@ -919,13 +819,14 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                     // 行级缓存命中：文本/词框/置信度整体复用，跳过 cls+rec+词框切分
                     if (TryGetRecLineCache(frame.Bitmap, frame.Region, box, out var cachedEntry))
                     {
+                        recCacheHits++;
                         var ce = cachedEntry!;
                         if (ce.Text != null)
                             lineResults[lineIdx] = (ce.Text, ce.Words, ce.Strategy, ce.Angle, ce.Confidence, ce.RecBox);
                         continue;
                     }
 
-                    var lineBmp = lineBmps[lineIdx];
+                    using var lineBmp = CropBitmap(frame.Bitmap, box);
                     if (lineBmp == null) continue;
 
                     // ===== rec 输入增强：背景色距离灰度化（保留色度对比 + 自动浅底深字极性）=====
@@ -1008,35 +909,54 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                     prepLines.Add((lineIdx, box, recSource, recBox, clsAngle, clsNeedRotate, bandBmp, orientedBmp));
                 }
 
+                LastRecCacheHits = recCacheHits;
+                if (recCacheHits > 0 && _logger.IsEnabled(LogLevel.Debug))
+                    _logger.LogDebug("RecCache: {Hits}/{Total} lines reused from same-frame line cache", recCacheHits, detBoxes.Count);
+
                 // ===== 批处理 RECOGNIZER (分批，支持动态 Batch 维度 [-1, 3, 48, -1]) =====
+                int[]? recognitionOrder = null;
+                if (explicitRectangle && prepLines.Count > MaxRecBatchSize)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var widths = prepLines.Select(line => GetRecognizerInputWidth(line.BaseSource, out _)).ToArray();
+                    recognitionOrder = RecognizerBatchPlanner.TryGroupByWidth(widths, MaxRecBatchSize);
+                }
+
                 for (int bStart = 0; bStart < prepLines.Count; bStart += MaxRecBatchSize)
                 {
                     ct.ThrowIfCancellationRequested();
                     int bCount = Math.Min(MaxRecBatchSize, prepLines.Count - bStart);
-                    var bSlice = prepLines.GetRange(bStart, bCount);
 
                     var recInputs = new (float[] Input, int Width)[bCount];
-                    for (int k = 0; k < bCount; k++)
-                    {
-                        recInputs[k] = PreprocessRec(bSlice[k].BaseSource);
-                    }
-
                     (string Text, float Confidence)[] batchDecoded;
-                    var recStart = sw.Elapsed;
+                    TimeSpan recStart;
                     try
                     {
+                        for (int k = 0; k < bCount; k++)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            int prepIndex = recognitionOrder?[bStart + k] ?? bStart + k;
+                            recInputs[k] = PreprocessRec(prepLines[prepIndex].BaseSource);
+                        }
+
+                        ct.ThrowIfCancellationRequested();
+                        recStart = sw.Elapsed;
                         batchDecoded = RunRecognizerBatch(holder.RecSession, recInputs, holder.CharDictionary);
                     }
                     finally
                     {
                         foreach (var ri in recInputs)
-                            ArrayPool<float>.Shared.Return(ri.Input);
+                        {
+                            if (ri.Input is not null) ArrayPool<float>.Shared.Return(ri.Input);
+                        }
                     }
                     recognizerTotal += sw.Elapsed - recStart;
 
                     for (int k = 0; k < bCount; k++)
                     {
-                        var item = bSlice[k];
+                        ct.ThrowIfCancellationRequested();
+                        int prepIndex = recognitionOrder?[bStart + k] ?? bStart + k;
+                        var item = prepLines[prepIndex];
                         var (recText, recConfidence) = batchDecoded[k];
 
                         string? cacheText = string.IsNullOrWhiteSpace(recText) ? null : recText;
@@ -1083,8 +1003,6 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                     item.BandBmp?.Dispose();
                     item.OrientedBmp?.Dispose();
                 }
-                foreach (var bmp in lineBmps)
-                    bmp?.Dispose();
             }
 
             // 按检测顺序组装行，保证日志与行序稳定
@@ -1173,6 +1091,14 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
 
             return result;
         }
+        catch (OnnxRuntimeException ex) when (attemptedDml)
+        {
+            _dmlFailed = true;
+            PublishProvider(_sessionGeneration, "CPU");
+            ClearFrameCaches();
+            _logger.LogWarning(ex, "DirectML OCR inference failed; using CPU for OCR until the accelerator is re-enabled");
+            return await RecognizeCoreAsync(frame, focusBand, forceCpu: true, explicitRectangle, ct).ConfigureAwait(false);
+        }
         catch (OperationCanceledException oce)
         {
             throw OcrException.Cancelled(oce.Message, oce);
@@ -1184,6 +1110,20 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         catch (Exception ex)
         {
             throw OcrException.InferenceFailed(ex.Message, ex);
+        }
+    }
+
+    private void ClearFrameCaches()
+    {
+        lock (_detCacheLock)
+        {
+            _detCacheBitmap = null;
+            _detCacheBoxes = null;
+        }
+        lock (_recCacheLock)
+        {
+            _recCacheBitmap = null;
+            _recCache = null;
         }
     }
 
@@ -1305,7 +1245,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         return (chw, scaleW, scaleH, inputW, inputH);
     }
 
-    private static (float[] PredMap, int OutW, int OutH) RunDetectorInference(
+    private static IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunDetectorInference(
         InferenceSession session, float[] input,
         int inputW, int inputH)
     {
@@ -1315,34 +1255,26 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
 
         var tensor = new DenseTensor<float>(input.AsMemory(0, 3 * inputH * inputW), dims);
         var inputValues = NamedOnnxValue.CreateFromTensor(inputName, tensor);
-        using var outputs = session.Run(new[] { inputValues });
-
-        var output = outputs.First();
-        var outTensor = output.AsTensor<float>();
-        var predMap = outTensor.ToArray();
-        int outH, outW;
-
-        var shape = outTensor.Dimensions.ToArray();
-        if (shape.Length == 4) { outH = shape[2]; outW = shape[3]; }
-        else if (shape.Length == 3) { outH = shape[1]; outW = shape[2]; }
-        else if (shape.Length == 2) { outH = shape[0]; outW = shape[1]; }
-        else { predMap = new float[inputH / 4 * inputW / 4]; outH = inputH / 4; outW = inputW / 4; Array.Fill(predMap, 0f); }
-
-        return (predMap, outW, outH);
-    }
-
-    private static List<PhysicalRect> RunDetector(
-        InferenceSession session, float[] input,
-        int inputW, int inputH,
-        float scaleW, float scaleH,
-        int origW, int origH)
-    {
-        var (predMap, outW, outH) = RunDetectorInference(session, input, inputW, inputH);
-        return DbPostprocess(predMap, outW, outH, inputW, inputH, scaleW, scaleH, origW, origH);
+        return session.Run(new[] { inputValues });
     }
 
     internal static List<PhysicalRect> DbPostprocess(
-        float[] predMap, int outW, int outH,
+        Tensor<float> prediction, int inputW, int inputH,
+        float scaleW, float scaleH,
+        int origW, int origH)
+    {
+        var shape = prediction.Dimensions;
+        if (shape.Length is < 2 or > 4) return [];
+
+        // Consume the contiguous ORT buffer while its owning outputs are alive.
+        ReadOnlySpan<float> map = prediction is DenseTensor<float> dense && !dense.IsReversedStride
+            ? dense.Buffer.Span
+            : prediction.ToArray();
+        return DbPostprocess(map, shape[^1], shape[^2], inputW, inputH, scaleW, scaleH, origW, origH);
+    }
+
+    internal static List<PhysicalRect> DbPostprocess(
+        ReadOnlySpan<float> predMap, int outW, int outH,
         int inputW, int inputH,
         float scaleW, float scaleH,
         int origW, int origH)
@@ -1367,7 +1299,8 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         mask = CloseMask(mask, outW, outH);
 
         // 2. Simple connected components via flood-fill (bounding boxes per component)
-        var visited = new bool[outH * outW];
+        // Consume each foreground pixel as it enters the queue.
+        var frontier = new Queue<(int X, int Y)>();
         var boxes = new List<PhysicalRect>();
 
         // Downscale factor from det input to pred map
@@ -1379,19 +1312,18 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             for (int x = 0; x < outW; x++)
             {
                 int idx = y * outW + x;
-                if (mask[idx] == 0 || visited[idx]) continue;
+                if (mask[idx] == 0) continue;
 
                 // BFS flood fill
-                var q = new Queue<(int X, int Y)>();
-                q.Enqueue((x, y));
-                visited[idx] = true;
+                frontier.Enqueue((x, y));
+                mask[idx] = 0;
                 int minX = x, maxX = x, minY = y, maxY = y;
                 float sumVal = 0;
                 int count = 0;
 
-                while (q.Count > 0)
+                while (frontier.TryDequeue(out var point))
                 {
-                    var (cx, cy) = q.Dequeue();
+                    var (cx, cy) = point;
                     var ci = cy * outW + cx;
                     if (ci < predMap.Length) sumVal += predMap[ci];
                     count++;
@@ -1404,22 +1336,22 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                     if (cx > 0)
                     {
                         var ni = cy * outW + cx - 1;
-                        if (mask[ni] == 1 && !visited[ni]) { visited[ni] = true; q.Enqueue((cx - 1, cy)); }
+                        if (mask[ni] == 1) { mask[ni] = 0; frontier.Enqueue((cx - 1, cy)); }
                     }
                     if (cx < outW - 1)
                     {
                         var ni = cy * outW + cx + 1;
-                        if (mask[ni] == 1 && !visited[ni]) { visited[ni] = true; q.Enqueue((cx + 1, cy)); }
+                        if (mask[ni] == 1) { mask[ni] = 0; frontier.Enqueue((cx + 1, cy)); }
                     }
                     if (cy > 0)
                     {
                         var ni = (cy - 1) * outW + cx;
-                        if (mask[ni] == 1 && !visited[ni]) { visited[ni] = true; q.Enqueue((cx, cy - 1)); }
+                        if (mask[ni] == 1) { mask[ni] = 0; frontier.Enqueue((cx, cy - 1)); }
                     }
                     if (cy < outH - 1)
                     {
                         var ni = (cy + 1) * outW + cx;
-                        if (mask[ni] == 1 && !visited[ni]) { visited[ni] = true; q.Enqueue((cx, cy + 1)); }
+                        if (mask[ni] == 1) { mask[ni] = 0; frontier.Enqueue((cx, cy + 1)); }
                     }
                 }
 
@@ -1542,51 +1474,61 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     internal static byte[] CloseMask(byte[] mask, int w, int h)
     {
         var dilated = new byte[w * h];
-        for (int y = 0; y < h; y++)
-        {
-            int row = y * w;
-            for (int x = 0; x < w; x++)
-            {
-                bool on = false;
-                for (int dy = -1; dy <= 1 && !on; dy++)
-                {
-                    int ny = y + dy;
-                    if (ny < 0 || ny >= h) continue;
-                    int nrow = ny * w;
-                    for (int dx = -1; dx <= 1; dx++)
-                    {
-                        int nx = x + dx;
-                        if (nx < 0 || nx >= w) continue;
-                        if (mask[nrow + nx] == 1) { on = true; break; }
-                    }
-                }
-                dilated[row + x] = on ? (byte)1 : (byte)0;
-            }
-        }
+        if (w == 0 || h == 0) return dilated;
 
         var closed = new byte[w * h];
-        for (int y = 0; y < h; y++)
+        // A centered 3×3 square is separable into vertical and horizontal three-pixel reductions.
+        var padded = new byte[w + 2];
+        var vertical = padded.AsSpan(1, w);
+        for (int pass = 0; pass < 2; pass++)
         {
-            int row = y * w;
-            for (int x = 0; x < w; x++)
+            bool dilate = pass == 0;
+            var source = dilate ? mask : dilated;
+            var target = dilate ? dilated : closed;
+            for (int y = 0; y < h; y++)
             {
-                bool all = true;
-                for (int dy = -1; dy <= 1 && all; dy++)
-                {
-                    int ny = y + dy;
-                    if (ny < 0 || ny >= h) continue; // 越界视为前景
-                    int nrow = ny * w;
-                    for (int dx = -1; dx <= 1; dx++)
-                    {
-                        int nx = x + dx;
-                        if (nx < 0 || nx >= w) continue; // 越界视为前景
-                        if (dilated[nrow + nx] == 0) { all = false; break; }
-                    }
-                }
-                closed[row + x] = all ? (byte)1 : (byte)0;
+                // Repeating the edge neighbor is equivalent to omitting it for both OR and AND.
+                int above = Math.Max(y - 1, 0) * w;
+                int below = Math.Min(y + 1, h - 1) * w;
+                Reduce(source.AsSpan(above, w), source.AsSpan(y * w, w), source.AsSpan(below, w),
+                    vertical, dilate, normalize: dilate);
+
+                padded[0] = vertical[0];
+                padded[^1] = vertical[^1];
+                Reduce(padded.AsSpan(0, w), vertical, padded.AsSpan(2, w), target.AsSpan(y * w, w),
+                    dilate, normalize: false);
             }
         }
         return closed;
+
+        static void Reduce(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b, ReadOnlySpan<byte> c,
+            Span<byte> result, bool dilate, bool normalize)
+        {
+            int i = 0;
+            if (Vector.IsHardwareAccelerated)
+            {
+                int width = Vector<byte>.Count;
+                for (; i <= result.Length - width; i += width)
+                {
+                    var va = new Vector<byte>(a[i..]);
+                    var vb = new Vector<byte>(b[i..]);
+                    var vc = new Vector<byte>(c[i..]);
+                    // The detector mask is binary. Preserve the contract that only byte 1 is on.
+                    var value = dilate ? va | vb | vc : va & vb & vc;
+                    if (normalize)
+                        value = (Vector.Equals(va, Vector<byte>.One) | Vector.Equals(vb, Vector<byte>.One) |
+                                 Vector.Equals(vc, Vector<byte>.One)) & Vector<byte>.One;
+                    value.CopyTo(result[i..]);
+                }
+            }
+            for (; i < result.Length; i++)
+            {
+                if (normalize)
+                    result[i] = (byte)((a[i] == 1 || b[i] == 1 || c[i] == 1) ? 1 : 0);
+                else
+                    result[i] = dilate ? (byte)(a[i] | b[i] | c[i]) : (byte)(a[i] & b[i] & c[i]);
+            }
+        }
     }
 
     // ==================== CLASSIFIER ====================
@@ -1674,6 +1616,14 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     // 放宽至 2560 保证 1200 宽以内的段落行不失真（仍 <3200 上限）。
     private const int RecMaxW = 2560;
 
+    private static int GetRecognizerInputWidth(Bitmap src, out int naturalWidth)
+    {
+        float ratio = (float)RecH / src.Height;
+        naturalWidth = (int)Math.Round(src.Width * ratio);
+        int targetWidth = Math.Clamp(naturalWidth, RecMinW, RecMaxW);
+        return (targetWidth + 3) / 4 * 4;
+    }
+
     private static (float[] Input, int Width) PreprocessRec(Bitmap src)
     {
         // 高度固定 RecH，宽度按纵横比缩放（与 PaddleOCR RecResizeImg 一致），
@@ -1681,10 +1631,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         // 纵横比失真导致长句识别错误率暴涨——这里绝不能拉伸。
         // 官方训练 image_shape 为 3x48x320，超宽行 clamp 到 RecMaxW 并右侧补黑
         // （CTC 对补黑时间步输出 blank，无副作用）。
-        float ratio = (float)RecH / src.Height;
-        int naturalW = (int)Math.Round(src.Width * ratio);
-        int targetW = Math.Clamp(naturalW, RecMinW, RecMaxW);
-        targetW = (targetW + 3) / 4 * 4;
+        int targetW = GetRecognizerInputWidth(src, out int naturalW);
 
         using var resized = new Bitmap(targetW, RecH, PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(resized))
@@ -1740,7 +1687,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         {
             if (inputs[i].Width > maxW) maxW = inputs[i].Width;
         }
-        maxW = Math.Max(RecMinW, (maxW + 31) / 32 * 32);
+        maxW = Math.Max(RecMinW, RecognizerBatchPlanner.AlignTensorWidth(maxW));
 
         // 单样本且宽度已对齐时直接复用，零复制
         if (batchSize == 1 && inputs[0].Width == maxW)

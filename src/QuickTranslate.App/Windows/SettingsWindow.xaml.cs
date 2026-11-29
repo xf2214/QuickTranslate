@@ -11,6 +11,7 @@ using QuickTranslate.App.Windows.Controls;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Cache;
 using QuickTranslate.Core.Options;
+using QuickTranslate.Core.Translation;
 using QuickTranslate.Infrastructure.AppData;
 using QuickTranslate.Infrastructure.Logging;
 using QuickTranslate.Infrastructure.Translation;
@@ -20,15 +21,18 @@ namespace QuickTranslate.App.Windows;
 
 public partial class SettingsWindow : Window
 {
+    private static readonly SemaphoreSlim SaveGate = new(1, 1);
     private readonly ISettingsManager _settingsManager;
     private readonly IHotkeyBroker _hotkeyBroker;
     private readonly IStartupRegistrar _startupRegistrar;
     private readonly IOcrEngine? _ocrEngine;
     private readonly CustomOpenAiTranslationProvider? _modelTester;
+    private IServiceScopeFactory? ModelTestScopes { get; init; }
     private readonly ICacheCleanupService? _cleanupService;
     private readonly IAppDataProvider? _appDataProvider;
     private readonly AppSettings _appSettings;
     private bool _apiKeyCleared;
+    private (TranslationProviderKind Provider, string? Endpoint) _apiKeyEditorScope;
 
     public SettingsWindow(
         ISettingsManager settingsManager,
@@ -41,6 +45,7 @@ public partial class SettingsWindow : Window
         IAppDataProvider? appDataProvider = null)
     {
         InitializeComponent();
+        AppVersionText.Text = $"v{typeof(SettingsWindow).Assembly.GetName().Version!.ToString(3)}";
 
         _settingsManager = settingsManager;
         _hotkeyBroker = hotkeyBroker;
@@ -57,6 +62,7 @@ public partial class SettingsWindow : Window
         CancelButton.Click += (s, e) => Close();
         SaveButton.Click += OnSaveClicked;
         ClearApiKeyButton.Click += OnClearApiKeyClicked;
+        CustomLlmBaseUrlBox.TextChanged += (_, _) => RefreshApiKeyEditor();
         RestoreDefaultsButton.Click += OnRestoreDefaultsClicked;
         TestModelButton.Click += OnTestModelClicked;
         CleanCacheButton.Click += OnCleanCacheClicked;
@@ -73,10 +79,13 @@ public partial class SettingsWindow : Window
         var startupRegistrar = sp.GetRequiredService<IStartupRegistrar>();
         var appSettings = sp.GetRequiredService<IOptions<AppSettings>>();
         var ocrEngine = sp.GetService<IOcrEngine>();
-        var modelTester = sp.GetService<CustomOpenAiTranslationProvider>();
         var cleanupService = sp.GetService<ICacheCleanupService>();
         var appDataProvider = sp.GetService<IAppDataProvider>();
-        return new SettingsWindow(settingsManager, hotkeyBroker, startupRegistrar, appSettings, ocrEngine, modelTester, cleanupService, appDataProvider);
+        return new SettingsWindow(settingsManager, hotkeyBroker, startupRegistrar, appSettings, ocrEngine,
+            cleanupService: cleanupService, appDataProvider: appDataProvider)
+        {
+            ModelTestScopes = sp.GetRequiredService<IServiceScopeFactory>()
+        };
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -92,17 +101,9 @@ public partial class SettingsWindow : Window
         CustomLlmSendTemperatureCheckBox.IsChecked = _appSettings.CustomLlmSendTemperature;
         UpdateCustomLlmPanelVisibility();
 
-        // API Key 状态
-        var existingKey = _settingsManager.GetApiKey();
-        if (!string.IsNullOrEmpty(existingKey))
-        {
-            ApiKeyBox.Password = new string('*', existingKey.Length);
-            UpdateApiKeyBadge(true);
-        }
-        else
-        {
-            UpdateApiKeyBadge(false);
-        }
+        ApiKeyBox.Password = string.Empty;
+        _apiKeyCleared = false;
+        RefreshApiKeyEditor();
 
         // 热键初始化
         var wordHotkey = new HotkeyCombo(_appSettings.WordHotkey.Modifiers, _appSettings.WordHotkey.Key);
@@ -147,7 +148,6 @@ public partial class SettingsWindow : Window
         // 系统状态
         RefreshSystemStatus();
 
-        _apiKeyCleared = false;
         HideError();
         HideToast();
 
@@ -274,9 +274,6 @@ public partial class SettingsWindow : Window
         // 热键注册状态（从 Broker 探测）
         UpdateHotkeyStatusPreview();
 
-        // 版本号
-        var ver = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-        AppVersionText.Text = ver != null ? $"v{ver.Major}.{ver.Minor}.{ver.Build}" : "v1.2.0";
     }
 
     private void OnClearApiKeyClicked(object sender, RoutedEventArgs e)
@@ -293,6 +290,27 @@ public partial class SettingsWindow : Window
         {
             UpdateCustomLlmPanelVisibility();
         }
+        RefreshApiKeyEditor();
+    }
+
+    private void RefreshApiKeyEditor()
+    {
+        if (!IsLoaded) return;
+        var provider = GetProviderKindFromCombo();
+        string? endpoint = null;
+        if (provider == TranslationProviderKind.CustomOpenAi)
+        {
+            try { endpoint = ChatCompletionsEndpoint.ForRequest(CustomLlmBaseUrlBox.Text, authenticated: true).AbsoluteUri; }
+            catch (TranslationException) { }
+        }
+
+        if (_apiKeyEditorScope != (provider, endpoint))
+        {
+            _apiKeyEditorScope = (provider, endpoint);
+            _apiKeyCleared = false;
+            ApiKeyBox.Password = string.Empty;
+        }
+        UpdateApiKeyBadge(!_apiKeyCleared && _settingsManager.GetApiKey(provider, endpoint) is not null);
     }
 
     private void UpdateCustomLlmPanelVisibility()
@@ -414,6 +432,7 @@ public partial class SettingsWindow : Window
 
     private async void OnSaveClicked(object sender, RoutedEventArgs e)
     {
+        if (!SaveButton.IsEnabled) return;
         HideError();
 
         var wordHotkey = WordHotkeyRecorder.Hotkey;
@@ -432,35 +451,31 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        // 自定义大模型配置校验：选了自定义引擎时必须给出完整可用的 BaseUrl/Model
         var providerKind = GetProviderKindFromCombo();
-        var customLlmValidation = SettingsValidator.ValidateCustomLlm(
-            CustomLlmBaseUrlBox.Text, CustomLlmModelBox.Text,
-            allowEmpty: providerKind != TranslationProviderKind.CustomOpenAi);
+        var endpoint = CustomLlmBaseUrlBox.Text.Trim();
+        var model = CustomLlmModelBox.Text.Trim();
+        var customLlmValidation = SettingsValidator.ValidateCustomLlm(endpoint, model, allowEmpty: true);
         if (!customLlmValidation.IsSuccess)
         {
-            ShowError(customLlmValidation.ErrorMessage ?? "自定义大模型配置无效");
-            return;
+            if (providerKind == TranslationProviderKind.CustomOpenAi)
+            {
+                ShowError(customLlmValidation.ErrorMessage ?? "自定义大模型配置无效");
+                return;
+            }
+            // Switching away can leave a half-edited field on the hidden panel.
+            endpoint = _appSettings.CustomLlmBaseUrl ?? string.Empty;
+            model = _appSettings.CustomLlmModel ?? string.Empty;
         }
 
+        SaveButton.IsEnabled = false;
         try
         {
-            if (_apiKeyCleared)
-            {
-                _settingsManager.SetApiKey(null);
-            }
-            else if (!string.IsNullOrEmpty(ApiKeyBox.Password) && !AllStars(ApiKeyBox.Password))
-            {
-                _settingsManager.SetApiKey(ApiKeyBox.Password);
-            }
-
-            if (StartOnBootBox.IsChecked == true)
-                _startupRegistrar.Enable();
-            else
-                _startupRegistrar.Disable();
+            bool requiresKey = providerKind == TranslationProviderKind.QwenMt || CustomLlmRequireApiKeyCheckBox.IsChecked == true;
+            var typedKey = ChatCompletionsEndpoint.NormalizeApiKey(ApiKeyBox.Password);
+            if (providerKind == TranslationProviderKind.CustomOpenAi && (endpoint.Length != 0 || typedKey.Length != 0))
+                _ = ChatCompletionsEndpoint.ForRequest(endpoint, authenticated: requiresKey);
 
             bool debugEnabled = DebugLoggingBox.IsChecked == true;
-            LoggingSwitch.SetDebugEnabled(debugEnabled);
 
             var targetLangItem = TargetLanguageBox.SelectedItem as SWC.ComboBoxItem;
             var displayStyleItem = PopupDisplayStyleBox.SelectedItem as SWC.ComboBoxItem;
@@ -484,31 +499,34 @@ public partial class SettingsWindow : Window
                 UseHardwareAcceleration = newHardware,
                 DisableSystemProxy = newProxy,
                 TranslationProvider = providerKind,
-                CustomLlmBaseUrl = CustomLlmBaseUrlBox.Text.Trim(),
-                CustomLlmModel = CustomLlmModelBox.Text.Trim(),
+                CustomLlmBaseUrl = endpoint,
+                CustomLlmModel = model,
                 CustomLlmRequireApiKey = CustomLlmRequireApiKeyCheckBox.IsChecked == true,
                 CustomLlmUseStreaming = CustomLlmUseStreamingCheckBox.IsChecked == true,
                 CustomLlmSendTemperature = CustomLlmSendTemperatureCheckBox.IsChecked == true,
                 CustomLlmMaxContextLines = _appSettings.CustomLlmMaxContextLines,
-                PopupDisplayStyle = displayStyle,
-                ResolvedApiKey = _settingsManager.GetApiKey()
+                PopupDisplayStyle = displayStyle
             };
 
-            await _settingsManager.SaveAsync(newSettings).ConfigureAwait(true);
+            bool replaceKey = requiresKey && typedKey.Length != 0;
+            bool changeKey = replaceKey || _apiKeyCleared;
+            await SaveWithHotkeysAsync(_hotkeyBroker, _appSettings, newSettings,
+                () => PersistSettingsAsync(newSettings, changeKey, replaceKey ? typedKey : null));
 
-            // 就地更新共享的 IOptions<AppSettings>.Value 实例（协调器/弹窗服务持有同一实例），
-            // 使目标语言、热键等改动无需重启即可被运行中的协调器读到。
-            _appSettings.ApplyFrom(newSettings);
-
-            _hotkeyBroker.UnregisterAll();
-            _hotkeyBroker.RegisterDefaultsFromSettings(newSettings);
+            if (newSettings.StartWithWindows)
+                _startupRegistrar.Enable();
+            else
+                _startupRegistrar.Disable();
+            LoggingSwitch.SetDebugEnabled(debugEnabled);
 
             // 更新其他 HotkeyRecorder 的 OtherHotkey（指向新保存的）
             WordHotkeyRecorder.OtherHotkey = new HotkeyCombo(newSettings.BlockHotkey.Modifiers, newSettings.BlockHotkey.Key);
             BlockHotkeyRecorder.OtherHotkey = new HotkeyCombo(newSettings.WordHotkey.Modifiers, newSettings.WordHotkey.Key);
 
             // 更新 API Key 徽章、系统状态
-            UpdateApiKeyBadge(!string.IsNullOrEmpty(_settingsManager.GetApiKey()));
+            _apiKeyCleared = false;
+            ApiKeyBox.Password = string.Empty;
+            RefreshApiKeyEditor();
             RefreshSystemStatus();
 
             // 核显加速状态变化：尝试重建 OCR Session，下一次 OCR 生效；失败则提示重启生效
@@ -516,89 +534,105 @@ public partial class SettingsWindow : Window
             string baseToast = "✔ 保存成功！设置已生效，可关闭窗口。" + proxySuffix;
             if (hardwareChanged)
             {
-                string hwToastSuffix = newHardware
-                    ? " 核显加速已开启，下一次 OCR 将尝试 DirectML（失败自动回退 CPU）。"
-                    : " 核显加速已关闭，已切回 CPU。";
-                // 优先尝试运行时重建
-                bool rebuilt = false;
+                string hwToastSuffix = " 核显设置将在重启后生效。";
                 if (_ocrEngine is QuickTranslate.Infrastructure.Ocr.PaddleOcrV6Engine paddle)
                 {
                     try
                     {
                         await paddle.RebuildSessionsIfNeededAsync().ConfigureAwait(true);
-                        rebuilt = true;
+                        hwToastSuffix = !newHardware
+                            ? " 核显加速已关闭，OCR 使用 CPU。"
+                            : paddle.ActiveExecutionProvider == "DML"
+                                ? " 块模式的 DirectML 加速已就绪。"
+                                : " DirectML 初始化失败，块模式使用 CPU。";
                     }
                     catch (Exception ex)
                     {
                         System.Diagnostics.Debug.WriteLine($"RebuildSessionsIfNeededAsync failed: {ex.Message}");
+                        hwToastSuffix = " OCR 暂未应用新的核显设置，请重启应用。";
                     }
                 }
-
-                if (rebuilt)
-                    ShowToast(baseToast + hwToastSuffix + " 已重建 OCR 引擎。");
-                else if (_ocrEngine is QuickTranslate.Infrastructure.Ocr.PaddleOcrV6Engine)
-                    ShowToast(baseToast + hwToastSuffix + " 重建中，下一次 OCR 生效。");
-                else
-                    ShowToast(baseToast + hwToastSuffix + " 重启后生效。");
-
-                SaveButton.IsEnabled = false;
-                var hwTimer = new System.Windows.Threading.DispatcherTimer
-                {
-                    Interval = TimeSpan.FromMilliseconds(600)
-                };
-                hwTimer.Tick += (s, _) =>
-                {
-                    SaveButton.IsEnabled = true;
-                    hwTimer.Stop();
-                };
-                hwTimer.Start();
-                return;
+                baseToast += hwToastSuffix;
             }
 
             // Toast 提示，不立即关闭窗口
-            SaveButton.IsEnabled = false;
             ShowToast(baseToast);
-
-            // 恢复按钮
-            var dispTimer = new System.Windows.Threading.DispatcherTimer
-            {
-                Interval = TimeSpan.FromMilliseconds(600)
-            };
-            dispTimer.Tick += (s, _) =>
-            {
-                SaveButton.IsEnabled = true;
-                dispTimer.Stop();
-            };
-            dispTimer.Start();
         }
         catch (Exception ex)
         {
             ShowError($"保存失败：{ex.Message}");
         }
+        finally
+        {
+            SaveButton.IsEnabled = true;
+        }
     }
 
-    private static bool AllStars(string s)
+    private async Task PersistSettingsAsync(AppSettings settings, bool changeKey, string? newKey)
     {
-        if (string.IsNullOrEmpty(s)) return false;
-        foreach (var c in s)
+        var provider = settings.TranslationProvider;
+        var endpoint = settings.CustomLlmBaseUrl;
+        var previousKey = changeKey ? _settingsManager.GetApiKey(provider, endpoint) : null;
+        if (changeKey) _settingsManager.SetApiKey(provider, endpoint, newKey);
+        try
         {
-            if (c != '*') return false;
+            await _settingsManager.SaveAsync(settings);
         }
-        return true;
+        catch (Exception saveError) when (changeKey)
+        {
+            try { _settingsManager.SetApiKey(provider, endpoint, previousKey); }
+            catch (Exception restoreError)
+            {
+                throw new InvalidOperationException("设置写入失败，原 API Key 未能恢复，请重新配置。",
+                    new AggregateException(saveError, restoreError));
+            }
+            throw;
+        }
+    }
+
+    internal static async Task SaveWithHotkeysAsync(IHotkeyBroker broker, AppSettings current,
+        AppSettings proposed, Func<Task> persist)
+    {
+        // A window can close and reopen while its previous save is still writing.
+        if (!SaveGate.Wait(0)) throw new InvalidOperationException("设置正在保存，请稍后再试。");
+        try
+        {
+            var oldWord = new HotkeyCombo(current.WordHotkey.Modifiers, current.WordHotkey.Key);
+            var oldBlock = new HotkeyCombo(current.BlockHotkey.Modifiers, current.BlockHotkey.Key);
+            var registration = broker.TryUpdateHotkeys(proposed.WordHotkey, proposed.BlockHotkey);
+            if (!registration.IsSuccess)
+                throw new InvalidOperationException($"无法注册快捷键。{registration.ErrorMessage}");
+
+            try
+            {
+                await persist();
+            }
+            catch (Exception error)
+            {
+                var rollback = broker.TryUpdateHotkeys(oldWord, oldBlock);
+                if (!rollback.IsSuccess)
+                    throw new InvalidOperationException($"写入设置失败，原快捷键恢复失败。{rollback.ErrorMessage}", error);
+                throw;
+            }
+            current.ApplyFrom(proposed);
+        }
+        finally
+        {
+            SaveGate.Release();
+        }
     }
 
     // ===== 模型连通性测试 =====
 
     /// <summary>
-    /// 解析测试用 API Key：输入框里的新值优先（全星号为掩码占位），
-    /// 其次用已保存的 Key；已点过「清除」则视为无 Key。
+    /// 测试优先使用当前输入；已保存的密钥仅能用于同一服务和端点。
     /// </summary>
-    private string ResolveApiKeyForTest()
+    private string ResolveApiKeyForTest(string endpoint)
     {
-        if (_apiKeyCleared) return string.Empty;
-        var typed = ApiKeyBox.Password;
-        if (!string.IsNullOrEmpty(typed) && !AllStars(typed)) return typed;
-        return _settingsManager.GetApiKey() ?? string.Empty;
+        if (CustomLlmRequireApiKeyCheckBox.IsChecked != true) return string.Empty;
+        var typedKey = ChatCompletionsEndpoint.NormalizeApiKey(ApiKeyBox.Password);
+        if (typedKey.Length != 0) return typedKey;
+        return _apiKeyCleared ? string.Empty : _settingsManager.GetApiKey(TranslationProviderKind.CustomOpenAi, endpoint) ?? string.Empty;
     }
 
     private void SetModelTestStatus(string text, string state)
@@ -615,23 +649,24 @@ public partial class SettingsWindow : Window
 
     private async void OnTestModelClicked(object sender, RoutedEventArgs e)
     {
-        if (_modelTester == null)
-        {
-            SetModelTestStatus("测试组件不可用", "fail");
-            return;
-        }
-
         var baseUrl = CustomLlmBaseUrlBox.Text.Trim();
         var model = CustomLlmModelBox.Text.Trim();
-        var apiKey = ResolveApiKeyForTest();
+        var apiKey = ResolveApiKeyForTest(baseUrl);
 
         TestModelButton.IsEnabled = false;
         SetModelTestStatus("正在测试…", "testing");
 
         try
         {
+            using var scope = ModelTestScopes?.CreateScope();
+            var tester = _modelTester ?? scope?.ServiceProvider.GetService<CustomOpenAiTranslationProvider>();
+            if (tester == null)
+            {
+                SetModelTestStatus("测试组件不可用", "fail");
+                return;
+            }
             using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(40));
-            var result = await _modelTester.TestConnectionAsync(baseUrl, model, apiKey,
+            var result = await tester.TestConnectionAsync(baseUrl, model, apiKey,
                 CustomLlmRequireApiKeyCheckBox.IsChecked == true,
                 CustomLlmUseStreamingCheckBox.IsChecked == true,
                 CustomLlmSendTemperatureCheckBox.IsChecked == true, cts.Token);
@@ -692,8 +727,10 @@ public partial class SettingsWindow : Window
             double freedMb = result.FreedBytes / (1024.0 * 1024.0);
             string freedStr = freedMb >= 0.1 ? $"{freedMb:F1} MB" : $"{result.FreedBytes / 1024.0:F0} KB";
 
-            CleanResultFeedbackText.Text = $"✓ 清理完成，已释放 {freedStr} 空间";
-            CleanResultFeedbackText.Foreground = (System.Windows.Media.Brush)FindResource("Success");
+            CleanResultFeedbackText.Text = result.L2Cleared
+                ? $"✓ 清理完成，已释放 {freedStr} 空间"
+                : $"已释放 {freedStr} 空间。翻译缓存未能清理。";
+            CleanResultFeedbackText.Foreground = (System.Windows.Media.Brush)FindResource(result.L2Cleared ? "Success" : "Danger");
             CleanResultFeedbackText.Visibility = Visibility.Visible;
 
             await RefreshCacheUsageAsync();

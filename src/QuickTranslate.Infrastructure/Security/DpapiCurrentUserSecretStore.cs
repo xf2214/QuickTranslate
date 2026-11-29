@@ -10,57 +10,159 @@ namespace QuickTranslate.Infrastructure.Security;
 
 public class DpapiCurrentUserSecretStore : ISecretStore
 {
-    readonly string _storeDir;
-    readonly byte[] _entropy;
-    readonly ILogger<DpapiCurrentUserSecretStore> _logger;
+    private const string ScopedPrefix = "translation.";
+    private readonly string _storeDir;
+    private readonly string _entropyFileName;
+    private readonly string? _legacyStoreDir;
+    private readonly ILogger<DpapiCurrentUserSecretStore> _logger;
+    private readonly object _entropyLock = new();
+    private byte[]? _entropy;
 
     public DpapiCurrentUserSecretStore(IOptions<SecretStoreOptions> opts, ILogger<DpapiCurrentUserSecretStore>? logger = null)
+        : this(opts, legacyStoreDirectory: null, logger)
+    {
+    }
+
+    internal DpapiCurrentUserSecretStore(IOptions<SecretStoreOptions> opts, string? legacyStoreDirectory,
+        ILogger<DpapiCurrentUserSecretStore>? logger = null)
     {
         _logger = logger ?? NullLogger<DpapiCurrentUserSecretStore>.Instance;
-        var dir = Path.IsPathRooted(opts.Value.DataDirectory) ? opts.Value.DataDirectory
-                    : Path.Combine(AppContext.BaseDirectory, opts.Value.DataDirectory);
-        Directory.CreateDirectory(dir);
-        _storeDir = dir;
-        _entropy = !string.IsNullOrEmpty(opts.Value.EntropyFile)
-                   ? LoadOrCreateEntropyFile(Path.Combine(dir, opts.Value.EntropyFile))
-                   : Array.Empty<byte>();
-    }
+        _storeDir = Path.GetFullPath(opts.Value.DataDirectory, AppContext.BaseDirectory);
+        _entropyFileName = opts.Value.EntropyFile;
+        _legacyStoreDir = legacyStoreDirectory is null ? null : Path.GetFullPath(legacyStoreDirectory);
 
-    byte[] LoadOrCreateEntropyFile(string path)
-    {
-        if (File.Exists(path)) return File.ReadAllBytes(path);
-        var b = new byte[32];
-        RandomNumberGenerator.Fill(b);
-        File.WriteAllBytes(path, b);
         try
         {
-            var fi = new FileInfo(path);
-            var fs = fi.GetAccessControl();
-            fs.SetSecurityDescriptorSddlForm("O:BAD:P(A;;FA;;;WD)");
+            Directory.CreateDirectory(_storeDir);
+            _ = GetEntropy();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (IsStorageFailure(ex))
         {
-            // SECURITY-relevant: ACL hardening failed — entropy file may be more broadly accessible than intended.
-            // Never log key material or file content; only exception type/message and error code.
-            _logger.LogWarning(ex, "[SecretStore.EntropyAcl] Failed to set restrictive ACL on entropy file [ErrorCode=SECRETSTORE_ENTROPY_ACL_FAIL] {ExType}: {Message}", ex.GetType().Name, ex.Message);
+            LogStorageFailure("SECRETSTORE_INIT_FAILED", ex);
         }
-        return b;
+
+        TryMigrateLegacyStore();
     }
 
-    string FileForKey(string key)
+    private byte[] GetEntropy()
+    {
+        lock (_entropyLock)
+        {
+            return _entropy ??= string.IsNullOrEmpty(_entropyFileName)
+                ? []
+                : LoadOrCreateEntropyFile(Path.Combine(_storeDir, _entropyFileName));
+        }
+    }
+
+    private byte[] LoadOrCreateEntropyFile(string path)
+    {
+        if (File.Exists(path)) return File.ReadAllBytes(path);
+        var entropy = RandomNumberGenerator.GetBytes(32);
+        try { WriteAtomic(path, entropy, overwrite: false); }
+        catch (IOException) when (File.Exists(path)) { return File.ReadAllBytes(path); }
+        return entropy;
+    }
+
+    private void TryMigrateLegacyStore()
+    {
+        var legacy = _legacyStoreDir;
+        if (legacy is null || StringComparer.OrdinalIgnoreCase.Equals(
+                Path.TrimEndingDirectorySeparator(legacy), Path.TrimEndingDirectorySeparator(_storeDir)))
+            return;
+
+        try
+        {
+            byte[]? legacyEntropy = null;
+            foreach (var source in Directory.EnumerateFiles(legacy, ScopedPrefix + "*.dpapi"))
+            {
+                var name = Path.GetFileName(source);
+                if (!IsScopedFileName(name)) continue;
+                var target = Path.Combine(_storeDir, name);
+                if (File.Exists(MigrationMarker(target))) continue;
+
+                try
+                {
+                    if (!File.Exists(target))
+                    {
+                        legacyEntropy ??= string.IsNullOrEmpty(_entropyFileName)
+                            ? []
+                            : File.ReadAllBytes(Path.Combine(legacy, _entropyFileName));
+                        var plaintext = ProtectedData.Unprotect(File.ReadAllBytes(source), legacyEntropy, DataProtectionScope.CurrentUser);
+                        try { SaveProtected(target, plaintext, overwrite: false); }
+                        finally { CryptographicOperations.ZeroMemory(plaintext); }
+                    }
+
+                    File.WriteAllBytes(MigrationMarker(target), []);
+                }
+                catch (Exception ex) when (IsStorageFailure(ex) || ex is ArgumentException)
+                {
+                    LogStorageFailure("SECRETSTORE_LEGACY_ENTRY_FAILED", ex);
+                }
+            }
+        }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception ex) when (IsStorageFailure(ex))
+        {
+            LogStorageFailure("SECRETSTORE_LEGACY_READ_FAILED", ex);
+        }
+    }
+
+    private static bool IsScopedFileName(string name)
+    {
+        const int HashLength = 64;
+        int scopeLength = ScopedPrefix.Length + HashLength;
+        if (name.Length != scopeLength + "_000000000000.dpapi".Length ||
+            !name.StartsWith(ScopedPrefix, StringComparison.Ordinal))
+            return false;
+
+        var scope = name[..scopeLength];
+        return scope.AsSpan(ScopedPrefix.Length).IndexOfAnyExcept("0123456789abcdef") < 0 &&
+               StringComparer.Ordinal.Equals(name, GetFileName(scope));
+    }
+
+    private static string GetFileName(string key)
     {
         var safe = string.Join("_", key.Split(Path.GetInvalidFileNameChars(), StringSplitOptions.RemoveEmptyEntries));
-        using var sha = SHA256.Create();
-        var hash = Convert.ToHexString(sha.ComputeHash(Encoding.UTF8.GetBytes(key))).ToLowerInvariant();
-        return Path.Combine(_storeDir, $"{safe}_{hash.Substring(0, 12)}.dpapi");
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(key)));
+        return $"{safe}_{hash[..12]}.dpapi";
     }
+
+    private string FileForKey(string key) => Path.Combine(_storeDir, GetFileName(key));
+
+    // A marker also records a deliberate clear while an old installation copy still exists.
+    private static string MigrationMarker(string path) => path + ".migration-complete";
 
     public void Save(string key, string value)
     {
         if (string.IsNullOrWhiteSpace(value)) { Delete(key); return; }
         var plain = Encoding.UTF8.GetBytes(value);
-        var cipher = ProtectedData.Protect(plain, _entropy, DataProtectionScope.CurrentUser);
-        File.WriteAllBytes(FileForKey(key), cipher);
+        try { SaveProtected(FileForKey(key), plain, overwrite: true); }
+        finally { CryptographicOperations.ZeroMemory(plain); }
+    }
+
+    private void SaveProtected(string path, byte[] plaintext, bool overwrite)
+    {
+        Directory.CreateDirectory(_storeDir);
+        var cipher = ProtectedData.Protect(plaintext, GetEntropy(), DataProtectionScope.CurrentUser);
+        WriteAtomic(path, cipher, overwrite);
+    }
+
+    private void WriteAtomic(string path, byte[] content, bool overwrite)
+    {
+        var temp = path + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllBytes(temp, content);
+            File.Move(temp, path, overwrite);
+        }
+        finally
+        {
+            try { File.Delete(temp); }
+            catch (Exception ex) when (IsStorageFailure(ex))
+            {
+                LogStorageFailure("SECRETSTORE_TEMP_DELETE_FAILED", ex);
+            }
+        }
     }
 
     public string? Load(string key)
@@ -68,15 +170,27 @@ public class DpapiCurrentUserSecretStore : ISecretStore
         var f = FileForKey(key);
         if (!File.Exists(f)) return null;
         var cipher = File.ReadAllBytes(f);
-        var plain = ProtectedData.Unprotect(cipher, _entropy, DataProtectionScope.CurrentUser);
-        return Encoding.UTF8.GetString(plain);
+        var plain = ProtectedData.Unprotect(cipher, GetEntropy(), DataProtectionScope.CurrentUser);
+        try { return Encoding.UTF8.GetString(plain); }
+        finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
     public void Delete(string key)
     {
         var f = FileForKey(key);
+        if (_legacyStoreDir is not null && IsScopedFileName(Path.GetFileName(f)))
+        {
+            Directory.CreateDirectory(_storeDir);
+            File.WriteAllBytes(MigrationMarker(f), []);
+        }
         if (File.Exists(f)) File.Delete(f);
     }
 
     public bool Exists(string key) => File.Exists(FileForKey(key));
+
+    private static bool IsStorageFailure(Exception ex) => ex is IOException or UnauthorizedAccessException or CryptographicException;
+
+    private void LogStorageFailure(string errorCode, Exception failure)
+        => _logger.LogWarning("Credential storage operation failed [ErrorCode={ErrorCode}] [ExceptionType={ExceptionType}]",
+            errorCode, failure.GetType().Name);
 }

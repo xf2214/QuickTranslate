@@ -14,6 +14,24 @@ namespace QuickTranslate.Tests.Coordination;
 
 public class BlockDragSelectionCoordinatorTests
 {
+    [Fact]
+    public async Task RectangleModelUnavailable_ShowsRecoveryInstructions()
+    {
+        using var coord = CreateCoordinator(out var cursor, out _, out _, out var ocr,
+            out _, out _, out var popup, out var router, out _, out var broker, enableDragSelection: true);
+        ocr.RecognizeTcs.SetException(OcrException.ModelLoadFailed());
+        cursor.CursorPos = new PhysicalPoint(100, 100);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
+        cursor.CursorPos = new PhysicalPoint(250, 240);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.End);
+
+        for (int i = 0; i < 50 && popup.ShowErrorCount == 0; i++) await Task.Delay(20);
+
+        var error = Assert.Single(popup.ShowErrorCalls);
+        Assert.Contains("检查模型文件", error.Msg);
+        Assert.Equal(0, router.TranslateBlockCount);
+    }
+
     private static BlockInteractionCoordinator CreateCoordinator(
         out FakeCursorService cursor,
         out FakeMonitorService monitors,
@@ -85,7 +103,7 @@ public class BlockDragSelectionCoordinatorTests
 
         var anchor = new PhysicalPoint(100, 100);
         cursor.CursorPos = anchor;
-        coord.HandleHoldStartForTest(anchor);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
 
         cursor.CursorPos = new PhysicalPoint(102, 103); // w=2, h=3 < 5
         coord.TriggerDragTickForTest();
@@ -104,7 +122,7 @@ public class BlockDragSelectionCoordinatorTests
 
         var anchor = new PhysicalPoint(100, 100);
         cursor.CursorPos = anchor;
-        coord.HandleHoldStartForTest(anchor);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
 
         cursor.CursorPos = new PhysicalPoint(250, 180); // w=150, h=80
         coord.TriggerDragTickForTest();
@@ -124,7 +142,7 @@ public class BlockDragSelectionCoordinatorTests
 
         var anchor = new PhysicalPoint(250, 180);
         cursor.CursorPos = anchor;
-        coord.HandleHoldStartForTest(anchor);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
 
         cursor.CursorPos = new PhysicalPoint(100, 100); // drag top-left
         coord.TriggerDragTickForTest();
@@ -132,6 +150,139 @@ public class BlockDragSelectionCoordinatorTests
         Assert.True(overlay.ShowTotalCount >= 1);
         var lastBox = overlay.UpdateCalls.Last().Box;
         Assert.Equal(new PhysicalRect(100, 100, 150, 80), lastBox);
+    }
+
+    [Fact]
+    public void RectanglePreview_ClampedAndUnchanged_DoesNotLookUpMonitorsOrRepositionAgain()
+    {
+        using var coord = CreateCoordinator(out var cursor, out var monitors, out var capture, out var ocr,
+            out _, out var overlay, out _, out _, out _, out var broker);
+        var anchorMonitor = monitors.Primary with
+        {
+            Bounds = new PhysicalRect(-1280, 0, 1280, 900),
+            DpiX = 144,
+            DpiY = 144
+        };
+        int monitorLookups = 0;
+        monitors.TryGetMonitorFromPointFunc = point =>
+        {
+            monitorLookups++;
+            return point.X < 0 ? anchorMonitor : monitors.Primary;
+        };
+        cursor.CursorPos = new PhysicalPoint(-120, 85);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
+
+        cursor.CursorPos = new PhysicalPoint(200, 205);
+        coord.TriggerDragTickForTest();
+
+        var first = Assert.Single(overlay.UpdateCalls);
+        Assert.Equal(new PhysicalRect(-120, 85, 119, 120), first.Box);
+        Assert.Equal(144u, first.DpiX);
+        cursor.CursorPos = new PhysicalPoint(500, 205);
+        for (int i = 0; i < 10; i++)
+            coord.TriggerDragTickForTest();
+
+        Assert.Equal(1, monitorLookups);
+        Assert.Single(overlay.UpdateCalls);
+        Assert.Empty(capture.CapturedRectFrames);
+        Assert.Equal(0, ocr.RecognizeCount);
+    }
+
+    [Fact]
+    public async Task RectangleRelease_UsesLatestCursorAndDisposesScreenshotBeforeTranslation()
+    {
+        using var coord = CreateCoordinator(out var cursor, out _, out var capture, out var ocr,
+            out _, out _, out _, out var translator, out _, out var broker);
+        var finalRect = new PhysicalRect(100, 100, 280, 160);
+        var lines = new[] { new OcrLine(new PhysicalRect(110, 110, 160, 24), Array.Empty<OcrWord>(), "Text for translation") };
+        var timings = new OcrTimings(TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero);
+        ocr.QueuedResults.Enqueue(new OcrLayoutResult(finalRect, lines, timings, DateTimeOffset.Now));
+        cursor.CursorPos = new PhysicalPoint(100, 100);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
+        cursor.CursorPos = new PhysicalPoint(200, 200);
+        coord.TriggerDragTickForTest();
+
+        cursor.CursorPos = new PhysicalPoint(380, 260);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.End, releasePoint: new PhysicalPoint(210, 210));
+        try
+        {
+            await translator.BlockTranslationStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var frame = Assert.Single(capture.CapturedRectFrames);
+            Assert.Equal(finalRect, frame.Region);
+            Assert.Equal(1, ocr.RecognizeCount);
+            Assert.Throws<ArgumentException>(() => _ = frame.Bitmap.Width);
+        }
+        finally
+        {
+            translator.TranslateBlockTcs.TrySetResult(FakeTranslationRouter.CreateResult(lines[0].Text, "zh-CN"));
+        }
+    }
+
+    [Fact]
+    public void RectanglePreview_DisplayChangeRefreshesDpiEvenWithStationaryCursor()
+    {
+        using var coord = CreateCoordinator(out var cursor, out var monitors, out _, out _,
+            out _, out var overlay, out _, out _, out _, out var broker);
+        cursor.CursorPos = new PhysicalPoint(100, 100);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
+        cursor.CursorPos = new PhysicalPoint(295, 240);
+        coord.TriggerDragTickForTest();
+
+        monitors.Primary = monitors.Primary with { DpiX = 192, DpiY = 192 };
+        coord.InvalidateRectangleMonitor();
+        coord.TriggerDragTickForTest();
+        coord.TriggerDragTickForTest();
+
+        Assert.Collection(overlay.ShowCalls,
+            previous => Assert.Equal(96u, previous.DpiX),
+            current => Assert.Equal(192u, current.DpiX));
+        Assert.Equal(overlay.ShowCalls[0].Box, overlay.ShowCalls[1].Box);
+    }
+
+    [Fact]
+    public void RectangleRelease_AnchorMonitorRemoved_CancelsWithoutCapturingAnotherMonitor()
+    {
+        using var coord = CreateCoordinator(out var cursor, out var monitors, out var capture, out _,
+            out _, out var overlay, out _, out _, out _, out var broker);
+        var remainingMonitor = monitors.Primary;
+        monitors.Primary = remainingMonitor with
+        {
+            Id = new MonitorId(new IntPtr(2), @"\\.\DISPLAY2"),
+            Bounds = new PhysicalRect(-1280, 0, 1280, 900)
+        };
+        cursor.CursorPos = new PhysicalPoint(-200, 85);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
+        cursor.CursorPos = new PhysicalPoint(-50, 280);
+        coord.TriggerDragTickForTest();
+        Assert.Single(overlay.ShowCalls);
+
+        monitors.Primary = remainingMonitor;
+        cursor.CursorPos = new PhysicalPoint(70, 280);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.End);
+
+        Assert.Equal(AppState.Idle, coord.State);
+        Assert.Empty(capture.CapturedRectFrames);
+        Assert.True(overlay.HideAllCount > 0);
+    }
+
+    [Fact]
+    public async Task RectangleCapture_UnexpectedRegionAfterRelease_IsNeverRecognizedOrTranslated()
+    {
+        using var coord = CreateCoordinator(out var cursor, out _, out var capture, out var ocr,
+            out _, out _, out var popup, out var translator, out _, out var broker);
+        capture.CaptureRectFunc = (region, monitor) =>
+            FakeScreenCapture.CreateFrame(new PhysicalRect(0, 0, region.Width, region.Height), monitor ?? MonitorId.Empty);
+        cursor.CursorPos = new PhysicalPoint(100, 100);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
+        cursor.CursorPos = new PhysicalPoint(360, 280);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.End);
+
+        for (int i = 0; i < 50 && popup.ShowErrorCount == 0; i++)
+            await Task.Delay(20);
+
+        Assert.Contains("重新框选", Assert.Single(popup.ShowErrorCalls).Msg);
+        Assert.Equal(0, ocr.RecognizeCount);
+        Assert.Equal(0, translator.TranslateBlockCount);
     }
 
     [Fact]
@@ -144,7 +295,7 @@ public class BlockDragSelectionCoordinatorTests
 
         var anchor = new PhysicalPoint(100, 100);
         cursor.CursorPos = anchor;
-        coord.HandleHoldStartForTest(anchor);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
 
         cursor.CursorPos = new PhysicalPoint(108, 106); // w=8, h=6 < 15
         coord.HandleHoldEndForTest();
@@ -182,7 +333,7 @@ public class BlockDragSelectionCoordinatorTests
 
         var anchor = new PhysicalPoint(100, 100);
         cursor.CursorPos = anchor;
-        coord.HandleHoldStartForTest(anchor);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
 
         cursor.CursorPos = new PhysicalPoint(300, 200); // w=200, h=100 >= 15
         coord.HandleHoldEndForTest();
@@ -209,7 +360,7 @@ public class BlockDragSelectionCoordinatorTests
 
         var anchor = new PhysicalPoint(100, 100);
         cursor.CursorPos = anchor;
-        coord.HandleHoldStartForTest(anchor);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
 
         cursor.CursorPos = new PhysicalPoint(300, 200);
         coord.TriggerDragTickForTest();
@@ -237,7 +388,7 @@ public class BlockDragSelectionCoordinatorTests
 
         var anchor = new PhysicalPoint(100, 100);
         cursor.CursorPos = anchor;
-        coord.HandleHoldStartForTest(anchor);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
 
         cursor.CursorPos = new PhysicalPoint(300, 200);
         coord.HandleHoldEndForTest();

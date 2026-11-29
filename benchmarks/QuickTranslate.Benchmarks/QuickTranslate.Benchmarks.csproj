@@ -7,6 +7,9 @@
     <AssemblyName>QuickTranslate.Benchmarks</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="QuickTranslate.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\src\QuickTranslate.Core\QuickTranslate.Core.csproj" />
     <ProjectReference Include="..\..\src\QuickTranslate.Platform\QuickTranslate.Platform.csproj" />
     <ProjectReference Include="..\..\src\QuickTranslate.Infrastructure\QuickTranslate.Infrastructure.csproj" />

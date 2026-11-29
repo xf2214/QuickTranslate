@@ -28,6 +28,9 @@ public class TranslationException : Exception
     public static TranslationException BadRequest(string? msg = null, Exception? inner = null)
         => new(TranslationErrorCode.BadRequest, msg ?? "请求参数不正确", inner);
 
+    public static TranslationException ConfigurationRequired(string? msg = null)
+        => new(TranslationErrorCode.ConfigurationRequired, msg ?? "请先在设置中配置翻译服务");
+
     public static TranslationException FromHttpStatus(int statusCode, string? body = null, Exception? inner = null)
         => statusCode switch
         {

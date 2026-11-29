@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using QuickTranslate.Core.Abstractions;
@@ -14,8 +15,9 @@ namespace QuickTranslate.Infrastructure.Translation;
 /// </summary>
 public class TranslationProviderDispatcher : ITranslationProvider
 {
-    private readonly CustomOpenAiTranslationProvider _custom;
-    private readonly QwenMtTranslationProvider _qwenMt;
+    private readonly IServiceScopeFactory? _scopeFactory;
+    private readonly CustomOpenAiTranslationProvider? _custom;
+    private readonly QwenMtTranslationProvider? _qwenMt;
     private readonly IOptions<AppSettings> _settings;
     private readonly ILogger<TranslationProviderDispatcher> _logger;
 
@@ -31,18 +33,32 @@ public class TranslationProviderDispatcher : ITranslationProvider
         _logger = logger;
     }
 
-    public string Name => ActiveProvider.Name;
+    internal TranslationProviderDispatcher(
+        IServiceScopeFactory scopeFactory,
+        IOptions<AppSettings> settings,
+        ILogger<TranslationProviderDispatcher> logger)
+    {
+        _scopeFactory = scopeFactory;
+        _settings = settings;
+        _logger = logger;
+    }
 
-    private ITranslationProvider ActiveProvider =>
-        _settings.Value.TranslationProvider == TranslationProviderKind.QwenMt ? _qwenMt : _custom;
+    public string Name => _settings.Value.TranslationProvider == TranslationProviderKind.QwenMt
+        ? QwenMtTranslationProvider.ProviderName : CustomOpenAiTranslationProvider.ProviderName;
 
     public async IAsyncEnumerable<TranslationChunk> TranslateAsync(
         TranslationRequest request,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        var provider = ActiveProvider;
+        ct.ThrowIfCancellationRequested();
+        var kind = _settings.Value.TranslationProvider;
+        // 作用域覆盖完整响应流。客户端在完成、取消或调用方提前停止枚举时释放，工厂继续复用底层连接。
+        using var scope = _scopeFactory?.CreateScope();
+        ITranslationProvider provider = kind == TranslationProviderKind.QwenMt
+            ? _qwenMt ?? scope!.ServiceProvider.GetRequiredService<QwenMtTranslationProvider>()
+            : _custom ?? scope!.ServiceProvider.GetRequiredService<CustomOpenAiTranslationProvider>();
         _logger.LogDebug("Translation routed to {Provider} (kind={Kind})",
-            provider.Name, _settings.Value.TranslationProvider);
+            provider.Name, kind);
 
         await foreach (var chunk in provider.TranslateAsync(request, ct))
         {

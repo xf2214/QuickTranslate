@@ -7,6 +7,12 @@ namespace QuickTranslate.Platform.Win32;
 
 public sealed class CursorService : ICursorService
 {
+    public unsafe PhysicalPoint GetPhysicalCursorPos()
+    {
+        POINT pt;
+        return User32.GetCursorPos(&pt) ? new PhysicalPoint(pt.X, pt.Y) : PhysicalPoint.Zero;
+    }
+
     public unsafe PhysicalPoint GetPhysicalCursorPos(out MonitorId monitorId)
     {
         POINT pt;

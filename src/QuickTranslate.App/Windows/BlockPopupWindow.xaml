@@ -5,151 +5,209 @@
         AllowsTransparency="True"
         Background="Transparent"
         Topmost="True"
+        ShowActivated="False"
         ShowInTaskbar="False"
         ResizeMode="NoResize"
         SizeToContent="Manual"
         WindowStartupLocation="Manual"
         Title="QuickTranslate Block Popup"
-        Width="340"
+        Width="380"
         MinHeight="110"
         MaxHeight="600"
         Left="0"
         Top="0">
-    <!-- 自包含按钮样式：测试会脱离 App 资源直接实例化本窗口 -->
     <Window.Resources>
-        <ResourceDictionary Source="/QuickTranslate.App;component/Themes/Generic.xaml"/>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/QuickTranslate.App;component/Themes/Generic.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+            <Style x:Key="SourceToggleStyle" TargetType="ToggleButton">
+                <Setter Property="MinHeight" Value="30"/>
+                <Setter Property="Cursor" Value="Hand"/>
+                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ToggleButton">
+                            <Border x:Name="Surface" Background="Transparent" BorderBrush="Transparent"
+                                    BorderThickness="1" CornerRadius="6" Padding="10,4">
+                                <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                  VerticalAlignment="Center"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Surface" Property="Background" Value="{StaticResource PopupAccentSurface}"/>
+                                </Trigger>
+                                <Trigger Property="IsKeyboardFocused" Value="True">
+                                    <Setter TargetName="Surface" Property="BorderBrush" Value="{StaticResource PopupAccent}"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+        </ResourceDictionary>
     </Window.Resources>
     <Border x:Name="RootBorder"
-            Background="#F8FFFFFF"
-            BorderBrush="#1A000000"
+            Background="White"
+            BorderBrush="{StaticResource PopupBorder}"
             BorderThickness="1"
             CornerRadius="12"
-            Padding="11"
+            Margin="2,1,2,4"
+            Padding="14,12"
             SnapsToDevicePixels="True"
             UseLayoutRounding="True"
-            TextElement.FontFamily="Segoe UI Variable Display, Segoe UI, Microsoft YaHei UI">
+            TextElement.FontFamily="Segoe UI, Microsoft YaHei UI">
         <Border.Effect>
-            <DropShadowEffect BlurRadius="18"
-                              ShadowDepth="3"
-                              Opacity="0.18"
-                              Color="Black"/>
+            <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.16" Color="#14233B"/>
         </Border.Effect>
         <Grid>
             <Grid.RowDefinitions>
-                <!-- 0: 元信息行（详细模式可见） -->
                 <RowDefinition Height="Auto"/>
-                <!-- 1: 译文（Hero） -->
                 <RowDefinition Height="*"/>
-                <!-- 2: 源文区（ToggleRow + Quote + divider） -->
                 <RowDefinition Height="Auto"/>
-                <!-- 3: 页脚 -->
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <!-- 详细模式元信息行：● 翻译中… / ● 完成 / ● 翻译失败 -->
-            <StackPanel x:Name="MetaRow" Grid.Row="0" Orientation="Horizontal" Margin="0 0 0 6" Visibility="Collapsed">
-                <Ellipse x:Name="MetaDot" Width="6" Height="6" Fill="#007AFF" VerticalAlignment="Center" Margin="0 0 6 0"/>
-                <TextBlock x:Name="MetaText" FontSize="11.5" FontWeight="Medium" Foreground="#6D6D72" Text="翻译中…" VerticalAlignment="Center"/>
-            </StackPanel>
+            <DockPanel x:Name="HeaderRow" Margin="0,0,0,8" LastChildFill="False">
+                <TextBlock Text="译文"
+                           FontSize="17"
+                           FontWeight="SemiBold"
+                           Foreground="{StaticResource PopupText}"
+                           VerticalAlignment="Center"/>
+                <Border x:Name="StreamingBadge"
+                        DockPanel.Dock="Right"
+                        Background="{StaticResource PopupAccentSurface}"
+                        CornerRadius="5"
+                        Padding="7,2"
+                        VerticalAlignment="Center"
+                        Visibility="Collapsed">
+                    <TextBlock Text="翻译中…"
+                               FontSize="11"
+                               FontWeight="Medium"
+                               Foreground="{StaticResource PopupAccent}"/>
+                </Border>
+            </DockPanel>
 
-            <!-- 译文 ScrollViewer：Compact 15/25  Detailed 14.5/24 通过代码切换 -->
             <ScrollViewer Grid.Row="1"
-                          x:Name="ScrollViewer1"
-                          MaxHeight="460"
+                          x:Name="TranslationScroll"
+                          HorizontalScrollBarVisibility="Disabled"
                           VerticalScrollBarVisibility="Auto">
                 <TextBlock x:Name="TranslationText"
                            FontSize="15"
-                           Foreground="#1C1C1E"
-                           LineHeight="25"
-                           TextWrapping="Wrap"
-                           Text=""/>
+                           Foreground="{StaticResource PopupText}"
+                           LineHeight="24"
+                           LineStackingStrategy="BlockLineHeight"
+                           TextWrapping="Wrap"/>
             </ScrollViewer>
 
-            <!-- 源文区：ToggleRow + Quote Border + hairline divider -->
-            <StackPanel Grid.Row="2" x:Name="SourceSection" Margin="0 6 0 0">
-                <!-- 折叠/展开触发行：Compact 显示“原文 (N 行)”，Detailed 作为右侧 chevron 触发 -->
-                <StackPanel x:Name="ToggleRow"
-                            Orientation="Horizontal"
-                            Visibility="Collapsed"
-                            Cursor="Hand"
-                            Background="Transparent">
-                    <TextBlock x:Name="ToggleChevron"
-                               Text="&#xE76C;"
-                               FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                               FontSize="10"
-                               Foreground="#8E8E93"
-                               VerticalAlignment="Center"
-                               Margin="0 0 4 0"/>
-                    <TextBlock x:Name="ToggleLabel"
-                               FontSize="12"
-                               Foreground="#8E8E93"
-                               Text="原文 (0 行)"
-                               VerticalAlignment="Center"/>
-                </StackPanel>
-                <!-- 浅灰引用块：#F5F5F7 CornerRadius8 Padding11,8 -->
-                <Border x:Name="SourceQuote"
-                        Background="#F5F5F7"
-                        CornerRadius="8"
-                        Padding="11,8"
-                        Margin="0 4 0 0"
-                        Visibility="Collapsed">
-                    <Grid>
+            <Border Grid.Row="2" x:Name="SourceSection"
+                    Background="{StaticResource PopupSurface}"
+                    BorderBrush="{StaticResource PopupBorder}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Margin="0,9,0,0"
+                    Visibility="Collapsed">
+                <StackPanel>
+                    <ToggleButton x:Name="SourceToggle"
+                                  AutomationProperties.Name="原文"
+                                  IsThreeState="False"
+                                  Style="{StaticResource SourceToggleStyle}">
+                        <StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="原文"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           Foreground="{StaticResource PopupSecondaryText}"
+                                           VerticalAlignment="Center"/>
+                                <TextBlock x:Name="SourceLineCount"
+                                           Grid.Column="1"
+                                           FontSize="11"
+                                           Foreground="{StaticResource PopupSecondaryText}"
+                                           Margin="0,0,9,0"
+                                           VerticalAlignment="Center"/>
+                                <TextBlock Grid.Column="2"
+                                           Text="&#xE70D;"
+                                           FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                           FontSize="10"
+                                           Foreground="{StaticResource PopupAccent}"
+                                           VerticalAlignment="Center"
+                                           RenderTransformOrigin="0.5,0.5">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsChecked, ElementName=SourceToggle}" Value="True">
+                                                    <Setter Property="RenderTransform">
+                                                        <Setter.Value>
+                                                            <RotateTransform Angle="180"/>
+                                                        </Setter.Value>
+                                                    </Setter>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Grid>
+                            <TextBlock x:Name="SourcePreview"
+                                       MaxHeight="36"
+                                       Margin="0,4,0,2"
+                                       FontSize="12"
+                                       Foreground="{StaticResource PopupSecondaryText}"
+                                       LineHeight="18"
+                                       LineStackingStrategy="BlockLineHeight"
+                                       TextWrapping="Wrap"
+                                       TextTrimming="CharacterEllipsis"
+                                       Visibility="Collapsed"/>
+                        </StackPanel>
+                    </ToggleButton>
+                    <ScrollViewer x:Name="SourceScroll"
+                                  AutomationProperties.Name="原文内容"
+                                  MaxHeight="120"
+                                  Margin="10,0,6,8"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  VerticalScrollBarVisibility="Auto"
+                                  Visibility="Collapsed">
                         <TextBlock x:Name="SourceText"
                                    FontSize="12"
-                                   Foreground="#6D6D72"
+                                   Foreground="{StaticResource PopupSecondaryText}"
                                    LineHeight="18"
-                                   TextWrapping="Wrap"
-                                   MaxHeight="54"
-                                   TextTrimming="CharacterEllipsis"
-                                   Text=""/>
-                        <!-- 详细模式右下角展开指示（点击展开到 120） -->
-                        <TextBlock x:Name="SourceExpandChevron"
-                                   HorizontalAlignment="Right"
-                                   VerticalAlignment="Bottom"
-                                   Text="&#xE76C;"
-                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                                   FontSize="9"
-                                   Foreground="#8E8E93"
-                                   Visibility="Collapsed"/>
-                    </Grid>
-                </Border>
-                <!-- hairline divider -->
-                <Rectangle x:Name="SourceDivider"
-                           Height="1"
-                           Fill="#1A000000"
-                           Margin="0 8 0 0"
-                           Visibility="Collapsed"/>
-            </StackPanel>
+                                   LineStackingStrategy="BlockLineHeight"
+                                   TextWrapping="Wrap"/>
+                    </ScrollViewer>
+                </StackPanel>
+            </Border>
 
-            <StackPanel Grid.Row="3"
-                        Orientation="Horizontal"
-                        HorizontalAlignment="Right"
-                        Margin="0 8 0 0">
-                <Button x:Name="SpeakButton"
-                        Style="{StaticResource PopupActionButton}"
-                        Padding="12 5"
-                        Margin="8 0 0 0"
-                        Visibility="Collapsed">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE767;"
-                                   FontFamily="Segoe Fluent Icons"
-                                   FontSize="12"
-                                   VerticalAlignment="Center"
-                                   Margin="0 1 5 0"/>
-                        <TextBlock Text="朗读" VerticalAlignment="Center"/>
-                    </StackPanel>
-                </Button>
-                <Button x:Name="CopyButton"
-                        Content="复制"
-                        Style="{StaticResource PopupActionButton}"
-                        Padding="12 5"
-                        Margin="8 0 0 0"/>
-                <Button x:Name="DismissButton"
-                        Content="关闭"
-                        Style="{StaticResource PopupDismissButton}"
-                        Padding="12 5"
-                        Margin="8 0 0 0"/>
-            </StackPanel>
+            <Border Grid.Row="3"
+                    BorderBrush="{StaticResource PopupBorder}"
+                    BorderThickness="0,1,0,0"
+                    Margin="0,8,0,0"
+                    Padding="0,8,0,0">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <Button x:Name="SpeakButton"
+                            Content="朗读"
+                            AutomationProperties.Name="朗读"
+                            ToolTip="朗读"
+                            Style="{StaticResource PopupActionButton}"
+                            Margin="6,0,0,0"
+                            Visibility="Collapsed"/>
+                    <Button x:Name="CopyButton"
+                            Content="复制"
+                            AutomationProperties.Name="复制译文"
+                            ToolTip="复制译文"
+                            Style="{StaticResource PopupCopyButton}"
+                            Margin="6,0,0,0"/>
+                    <Button x:Name="DismissButton"
+                            Content="关闭"
+                            AutomationProperties.Name="关闭"
+                            ToolTip="关闭"
+                            Style="{StaticResource PopupDismissButton}"
+                            Margin="6,0,0,0"/>
+                </StackPanel>
+            </Border>
         </Grid>
     </Border>
 </Window>

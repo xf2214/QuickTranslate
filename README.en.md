@@ -97,6 +97,7 @@ Grab the latest `win-x64` zip from [Releases](https://github.com/xf2214/QuickTra
 
 ```powershell
 # Requires Windows 10/11 x64 + .NET 10 SDK
+.\scripts\download-v6-final.ps1
 dotnet build QuickTranslate.sln
 dotnet run --project src/QuickTranslate.App
 ```
@@ -162,12 +163,14 @@ See the [2026-10-26 hot-path measurements](docs/benchmark-results/2026-10-26-hot
 
 - Screenshots exist only in memory and are released immediately after OCR — **never written to disk by default**
 - Only the **recognized text** reaches the cloud — **screen images are never uploaded**
-- API keys encrypted with DPAPI CurrentUser; never serialized as plaintext into any file or log
+- API keys are encrypted with DPAPI CurrentUser and bound to the provider and API endpoint. Remote and authenticated endpoints require HTTPS. After updating, enter each key saved by an older version again in Settings.
 - Logs capture timing, lengths, and error codes only — no content by default
 
 ### Model assets
 
-The default is **PP-OCRv6 medium**. `assets/models/version.json` pins detector, recognizer, and character-dictionary SHA-256 hashes; the in-app downloader verifies them before reporting success. The orientation classifier is optional. Missing models still fall back to Mock OCR, whose output is not a real recognition result. Download for a source checkout:
+The default is **PP-OCRv6 Small**. `assets/models/version.json` pins the sources and SHA-256 hashes for the detector, recognizer, and character dictionary. The downloader reuses files with matching hashes and installs the verified set together. The orientation classifier is optional. If models are missing, restore them from the release package or download them, then restart the app.
+
+From a source checkout:
 
 ```powershell
 .\scripts\download-v6-final.ps1
@@ -193,6 +196,14 @@ After downloading models, run integrity and recognition tests separately from th
 Remove-Item Env:QUICKTRANSLATE_DISABLE_DEV_MODEL_PATHS -ErrorAction SilentlyContinue
 dotnet test QuickTranslate.sln -c Release --filter "Category=Model|FullyQualifiedName~RealOcrRecognitionTests"
 ```
+
+Run a quick preview and selection latency benchmark with the local models:
+
+```powershell
+dotnet run --project benchmarks/QuickTranslate.Benchmarks -c Release -- fast
+```
+
+The report gives P50, P95, and the number of successful attempts for the preview, final word selection, and final block selection. The benchmark uses synthetic screen images and real OCR. OS hotkey delivery, WPF rendering, and cloud requests are outside the measured interval. Runs with no successful samples show `N/A`.
 
 </details>
 

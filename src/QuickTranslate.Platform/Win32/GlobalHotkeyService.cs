@@ -1,20 +1,22 @@
 using System.Runtime.InteropServices;
 using System.ComponentModel;
-using System.Windows;
 using System.Windows.Interop;
+using Microsoft.Extensions.Logging;
 using QuickTranslate.Core.Abstractions;
+using QuickTranslate.Core.Geometry;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Platform.UnmanagedMethods;
 using QuickTranslate.Platform.Hotkeys;
 
 namespace QuickTranslate.Platform.Win32;
 
-public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
+public sealed class GlobalHotkeyService : IGlobalHotkeyService, IPointerPressSource, IDisposable
 {
     private const int MessageHandled = 0;
     private const int HC_ACTION = 0;
 
     private readonly HwndSource _source;
+    private readonly ILogger<GlobalHotkeyService>? _logger;
     private readonly Dictionary<int, (HotkeyModifiers Modifiers, KeyboardKey Key)> _registered = new();
     private bool _disposed;
 
@@ -22,6 +24,7 @@ public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
     private readonly Dictionary<int, (HotkeyModifiers Modifiers, KeyboardKey Key)> _mouseButtonHotkeys = new();
     private IntPtr _mouseHookHandle = IntPtr.Zero;
     private User32.LowLevelMouseProc? _mouseHookProc;
+    private Action<PhysicalPoint>? _pointerPressed;
 
     // 键盘长按检测：WH_KEYBOARD_LL 钩子
     private IntPtr _keyboardHookHandle = IntPtr.Zero;
@@ -32,8 +35,24 @@ public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
     public event EventHandler<HotkeyEventArgs>? HotkeyPressed;
     public event EventHandler<KeyStateChangedEventArgs>? KeyStateChanged;
 
-    public GlobalHotkeyService()
+    public event Action<PhysicalPoint> PointerPressed
     {
+        add
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _pointerPressed += value;
+            EnsureMouseHookInstalled();
+        }
+        remove
+        {
+            _pointerPressed -= value;
+            ReleaseMouseHookIfUnused();
+        }
+    }
+
+    public GlobalHotkeyService(ILogger<GlobalHotkeyService>? logger = null)
+    {
+        _logger = logger;
         var parameters = new HwndSourceParameters("QuickTranslate.GlobalHotkeyWindow")
         {
             ParentWindow = IntPtr.Zero,
@@ -67,7 +86,9 @@ public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
             uint modifiers = (uint)(lParam.ToInt64() & 0xFFFF);
             int vk = (int)((lParam.ToInt64() >> 16) & 0xFFFF);
 
-            if (_registered.TryGetValue(id, out var info))
+            // RegisterHotKey still reserves the combination. Block is dispatched
+            // from its physical down/up pair so one press cannot fire twice.
+            if (id != DefaultHotkeyBroker.BlockId && _registered.ContainsKey(id))
             {
                 HotkeyModifiers mods = HotkeyModifiers.None;
                 if ((modifiers & User32.MOD_ALT) != 0) mods |= HotkeyModifiers.Alt;
@@ -91,14 +112,7 @@ public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
 
                 var args = new HotkeyEventArgs(id, mods, key);
 
-                if (Application.Current?.Dispatcher != null)
-                {
-                    Application.Current.Dispatcher.BeginInvoke(() => HotkeyPressed?.Invoke(this, args));
-                }
-                else
-                {
-                    HotkeyPressed?.Invoke(this, args);
-                }
+                _ = _source.Dispatcher.BeginInvoke(() => HotkeyPressed?.Invoke(this, args));
             }
 
             handled = true;
@@ -137,6 +151,9 @@ public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
         if (ok)
         {
             _registered[id] = (modifiers, key);
+            _mouseButtonHotkeys.Remove(id);
+            _downTimes.Remove(id);
+            ReleaseMouseHookIfUnused();
             EnsureKeyboardHookInstalled();
         }
 
@@ -145,25 +162,31 @@ public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
 
     private bool RegisterMouseButtonHotkey(int id, HotkeyModifiers modifiers, KeyboardKey key)
     {
-        // 移除旧的鼠标按键注册
-        _mouseButtonHotkeys.Remove(id);
+        if (_mouseButtonHotkeys.Any(pair => pair.Key != id && pair.Value == (modifiers, key)) ||
+            !EnsureMouseHookInstalled())
+            return false;
 
+        if (_registered.Remove(id))
+            User32.UnregisterHotKey(_source.Handle, id);
+        _downTimes.Remove(id);
         _mouseButtonHotkeys[id] = (modifiers, key);
-
-        // 确保钩子已安装
-        EnsureMouseHookInstalled();
-
         return true;
     }
 
-    private void EnsureMouseHookInstalled()
+    private bool EnsureMouseHookInstalled()
     {
         if (_mouseHookHandle != IntPtr.Zero)
-            return;
+            return true;
 
         _mouseHookProc = MouseHookCallback;
         IntPtr hMod = Kernel32.GetModuleHandleW(null);
         _mouseHookHandle = User32.SetWindowsHookExW(User32.WH_MOUSE_LL, _mouseHookProc, hMod, 0);
+        if (_mouseHookHandle == IntPtr.Zero)
+        {
+            _mouseHookProc = null;
+            _logger?.LogWarning("Unable to install mouse hook, Win32={ErrorCode}", Marshal.GetLastWin32Error());
+        }
+        return _mouseHookHandle != IntPtr.Zero;
     }
 
     private void EnsureKeyboardHookInstalled()
@@ -203,27 +226,8 @@ public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
                     if ((int)key != vk)
                         continue;
 
-                    if (isDown)
-                    {
-                        if (!CheckModifiers(mods))
-                            continue;
-                        if (_downTimes.ContainsKey(id))
-                            continue; // ignore auto-repeat
-                        _downTimes[id] = DateTime.UtcNow;
-                        var args = new KeyStateChangedEventArgs(id, KeyStatePhase.Down, null, DateTimeOffset.UtcNow);
-                        RaiseKeyStateChanged(args);
-                    }
-                    else if (isUp)
-                    {
-                        // Up 不校验修饰键：用户常先松 Alt 再松 2，此时 CheckModifiers(Alt) 已为 false，
-                        // 若仍校验会导致 Up 丢失 → 计时器永不取消 → 短按也被误判为长按
-                        if (!_downTimes.TryGetValue(id, out var downTime))
-                            continue;
-                        _downTimes.Remove(id);
-                        var duration = DateTime.UtcNow - downTime;
-                        var args = new KeyStateChangedEventArgs(id, KeyStatePhase.Up, duration, DateTimeOffset.UtcNow);
-                        RaiseKeyStateChanged(args);
-                    }
+                    if (!isDown || ReadModifiers() == mods)
+                        TrackKeyState(id, isDown);
                 }
             }
         }
@@ -233,85 +237,93 @@ public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
 
     private void RaiseKeyStateChanged(KeyStateChangedEventArgs args)
     {
-        // 长按 400ms 判定对时序敏感：BeginInvoke 异步会导致 Down/Up 在 UI 线程的
-        // 队列中乱序，短按也可能在 400ms 后才处理 Down 而误触发 HoldStart。
-        // 改为同步 Invoke 确保 Down/Up 顺序与物理按键一致，Hold 计时才能准确区分点按与长按。
-        if (Application.Current?.Dispatcher != null && !Application.Current.Dispatcher.CheckAccess())
-        {
-            Application.Current.Dispatcher.Invoke(() => KeyStateChanged?.Invoke(this, args));
-        }
-        else
-        {
-            KeyStateChanged?.Invoke(this, args);
-        }
+        // Use the same ordered dispatcher queue as Escape. Native hooks never
+        // wait for OCR cancellation, layout, or popup updates.
+        _ = _source.Dispatcher.BeginInvoke(() => KeyStateChanged?.Invoke(this, args));
     }
 
     private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode == HC_ACTION && _mouseButtonHotkeys.Count > 0)
+        if (nCode == HC_ACTION)
         {
             int msg = (int)wParam;
-            KeyboardKey? pressedButton = null;
-
-            if (msg == User32.WM_XBUTTONDOWN)
+            var key = msg switch
             {
-                // HIWORD of lParam contains the xbutton (1 or 2)
-                int hiWord = Marshal.ReadInt32(lParam, 8); // HIWORD is at offset 8 (after POINT + mouseData low word)
-                int xButton = (hiWord >> 16) & 0xFFFF;
-                pressedButton = xButton == User32.XBUTTON1 ? KeyboardKey.XButton1 : KeyboardKey.XButton2;
-            }
-            else if (msg == User32.WM_LBUTTONDOWN)
+                User32.WM_LBUTTONDOWN or User32.WM_LBUTTONUP => KeyboardKey.LButton,
+                User32.WM_RBUTTONDOWN or User32.WM_RBUTTONUP => KeyboardKey.RButton,
+                User32.WM_MBUTTONDOWN or User32.WM_MBUTTONUP => KeyboardKey.MButton,
+                User32.WM_XBUTTONDOWN or User32.WM_XBUTTONUP => (Marshal.ReadInt32(lParam, 8) >> 16) == User32.XBUTTON1
+                    ? KeyboardKey.XButton1
+                    : KeyboardKey.XButton2,
+                _ => KeyboardKey.None
+            };
+            if (key != KeyboardKey.None)
             {
-                pressedButton = KeyboardKey.LButton;
-            }
-            else if (msg == User32.WM_RBUTTONDOWN)
-            {
-                pressedButton = KeyboardKey.RButton;
-            }
-            else if (msg == User32.WM_MBUTTONDOWN)
-            {
-                pressedButton = KeyboardKey.MButton;
-            }
-
-            if (pressedButton != null)
-            {
-                foreach (var kvp in _mouseButtonHotkeys)
-                {
-                    if (kvp.Value.Key == pressedButton && CheckModifiers(kvp.Value.Modifiers))
-                    {
-                        var args = new HotkeyEventArgs(kvp.Key, kvp.Value.Modifiers, kvp.Value.Key);
-
-                        if (Application.Current?.Dispatcher != null)
-                        {
-                            Application.Current.Dispatcher.BeginInvoke(() => HotkeyPressed?.Invoke(this, args));
-                        }
-                        else
-                        {
-                            HotkeyPressed?.Invoke(this, args);
-                        }
-                    }
-                }
+                bool isDown = msg is User32.WM_XBUTTONDOWN or User32.WM_LBUTTONDOWN or User32.WM_RBUTTONDOWN or User32.WM_MBUTTONDOWN;
+                var point = new PhysicalPoint(Marshal.ReadInt32(lParam), Marshal.ReadInt32(lParam, 4));
+                ProcessMouseButton(key, isDown, point, ReadModifiers());
             }
         }
 
         return User32.CallNextHookEx(_mouseHookHandle, nCode, wParam, lParam);
     }
 
-    private static bool CheckModifiers(HotkeyModifiers required)
+    internal void ProcessMouseButton(KeyboardKey button, bool isDown, PhysicalPoint point, HotkeyModifiers modifiers)
     {
-        if (required == HotkeyModifiers.None)
-            return true;
+        if (isDown && _pointerPressed is { } observers)
+            _ = _source.Dispatcher.BeginInvoke(() => observers(point));
 
-        bool alt = (User32.GetAsyncKeyState(0x12) & 0x8000) != 0;       // VK_MENU
-        bool ctrl = (User32.GetAsyncKeyState(0x11) & 0x8000) != 0;      // VK_CONTROL
-        bool shift = (User32.GetAsyncKeyState(0x10) & 0x8000) != 0;     // VK_SHIFT
-        bool win = (User32.GetAsyncKeyState(0x5B) & 0x8000) != 0 || (User32.GetAsyncKeyState(0x5C) & 0x8000) != 0; // VK_LWIN/VK_RWIN
+        foreach (var (id, combo) in _mouseButtonHotkeys.ToArray())
+        {
+            if (combo.Key != button || (isDown && combo.Modifiers != modifiers))
+                continue;
 
-        if (required.HasFlag(HotkeyModifiers.Alt) && !alt) return false;
-        if (required.HasFlag(HotkeyModifiers.Ctrl) && !ctrl) return false;
-        if (required.HasFlag(HotkeyModifiers.Shift) && !shift) return false;
-        if (required.HasFlag(HotkeyModifiers.Win) && !win) return false;
-        return true;
+            if (id == DefaultHotkeyBroker.BlockId)
+            {
+                TrackKeyState(id, isDown, point);
+            }
+            else if (isDown)
+            {
+                var args = new HotkeyEventArgs(id, combo.Modifiers, button);
+                _ = _source.Dispatcher.BeginInvoke(() => HotkeyPressed?.Invoke(this, args));
+            }
+        }
+    }
+
+    private void TrackKeyState(int id, bool isDown, PhysicalPoint? mousePoint = null)
+    {
+        var timestamp = DateTimeOffset.UtcNow;
+        if (isDown)
+        {
+            if (_downTimes.TryAdd(id, timestamp.UtcDateTime))
+                RaiseKeyStateChanged(new KeyStateChangedEventArgs(id, KeyStatePhase.Down, null, timestamp));
+        }
+        // Release may arrive after a modifier has already been released.
+        else if (_downTimes.Remove(id, out var downTime))
+        {
+            // Capture before posting. The cursor may move before the dispatcher handles the release.
+            var releasePoint = id == DefaultHotkeyBroker.BlockId ? mousePoint ?? ReadReleasePoint() : null;
+            RaiseKeyStateChanged(new KeyStateChangedEventArgs(id, KeyStatePhase.Up, timestamp.UtcDateTime - downTime, timestamp)
+                { ReleasePoint = releasePoint });
+        }
+    }
+
+    private static unsafe PhysicalPoint? ReadReleasePoint()
+    {
+        POINT point;
+        return User32.GetCursorPos(&point) ? new PhysicalPoint(point.X, point.Y) : null;
+    }
+
+    private static HotkeyModifiers ReadModifiers()
+    {
+        static bool IsDown(int key) => (User32.GetAsyncKeyState(key) & 0x8000) != 0;
+
+        var modifiers = HotkeyModifiers.None;
+        if (IsDown(0x12)) modifiers |= HotkeyModifiers.Alt;
+        if (IsDown(0x11)) modifiers |= HotkeyModifiers.Ctrl;
+        if (IsDown(0x10)) modifiers |= HotkeyModifiers.Shift;
+        if (IsDown(0x5B) || IsDown(0x5C)) modifiers |= HotkeyModifiers.Win;
+        return modifiers;
     }
 
     private static bool IsMouseButton(KeyboardKey key)
@@ -335,13 +347,7 @@ public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
         _mouseButtonHotkeys.Remove(id);
         _downTimes.Remove(id);
 
-        // 没有鼠标按键热键时卸载钩子
-        if (_mouseButtonHotkeys.Count == 0 && _mouseHookHandle != IntPtr.Zero)
-        {
-            User32.UnhookWindowsHookEx(_mouseHookHandle);
-            _mouseHookHandle = IntPtr.Zero;
-            _mouseHookProc = null;
-        }
+        ReleaseMouseHookIfUnused();
 
         // Keep the keyboard hook alive for Escape, including mouse-only configurations.
     }
@@ -355,7 +361,6 @@ public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
 
     private void ClearRegistrations()
     {
-
         foreach (int id in _registered.Keys)
         {
             User32.UnregisterHotKey(_source.Handle, id);
@@ -364,18 +369,23 @@ public sealed class GlobalHotkeyService : IGlobalHotkeyService, IDisposable
         _mouseButtonHotkeys.Clear();
         _downTimes.Clear();
 
-        if (_mouseHookHandle != IntPtr.Zero)
-        {
-            User32.UnhookWindowsHookEx(_mouseHookHandle);
-            _mouseHookHandle = IntPtr.Zero;
-            _mouseHookProc = null;
-        }
+        ReleaseMouseHookIfUnused();
+    }
 
+    private void ReleaseMouseHookIfUnused()
+    {
+        if (_mouseHookHandle == IntPtr.Zero || _mouseButtonHotkeys.Count != 0 || _pointerPressed != null)
+            return;
+
+        User32.UnhookWindowsHookEx(_mouseHookHandle);
+        _mouseHookHandle = IntPtr.Zero;
+        _mouseHookProc = null;
     }
 
     public void Dispose()
     {
         if (_disposed) return;
+        _pointerPressed = null;
         ClearRegistrations();
         if (_keyboardHookHandle != IntPtr.Zero)
         {

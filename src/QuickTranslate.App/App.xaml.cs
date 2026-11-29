@@ -88,12 +88,15 @@ public partial class App : WpfApplication
             _trayIconService.Show();
             _logger.LogInformation("Tray icon shown");
 
+            AppHost.PrepareInteraction(sp);
             var settings = sp.GetRequiredService<IOptions<AppSettings>>().Value;
             _hotkeyBroker = sp.GetRequiredService<IHotkeyBroker>();
             _hotkeyBroker.RegisterDefaultsFromSettings(settings);
             _logger.LogInformation("Hotkeys registered: {WordHotkey} (Word), {BlockHotkey} (Block), Esc (Cancel)",
                 $"{settings.WordHotkey.Modifiers}+{settings.WordHotkey.Key}",
                 $"{settings.BlockHotkey.Modifiers}+{settings.BlockHotkey.Key}");
+
+            AppHost.WarmUpInBackground(sp);
 
             // 启动检查流水线：不阻塞 OnStartup，6s 兜底 + 900ms 淡出由窗口自身保障
             var splash = _splashWindow;

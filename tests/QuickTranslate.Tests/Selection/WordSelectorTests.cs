@@ -51,6 +51,19 @@ public class WordSelectorTests
     }
 
     [Fact]
+    public void AnchorInsideWord_PrefersItOverSmallerNeighborWhosePaddingOverlaps()
+    {
+        var target = new OcrWord(new PhysicalRect(100, 10, 50, 20), "large", 0.99f, 0);
+        var neighbor = new OcrWord(new PhysicalRect(151, 10, 14, 20), "is", 0.99f, 0);
+        var line = new OcrLine(new PhysicalRect(100, 10, 65, 20), new[] { target, neighbor });
+
+        var result = _selector.SelectWord(CreateOcr(line), new PhysicalPoint(149, 20));
+
+        Assert.Equal(target.Text, result.Text);
+        Assert.Equal(target.Box, result.Box);
+    }
+
+    [Fact]
     public void Case1b_CursorVerticallyOutsideTightenedWordBox_StillSelectsSameLineWord()
     {
         // 词框垂直收紧后只贴墨水（y 5..17），光标在行内但词框垂直范围外（y=32）：

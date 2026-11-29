@@ -2,11 +2,15 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
+using QuickTranslate.App.Bootstrap;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Options;
+using QuickTranslate.Core.Translation;
 using QuickTranslate.Infrastructure;
 using QuickTranslate.Infrastructure.AppData;
 using QuickTranslate.Infrastructure.Persistence;
+using QuickTranslate.Infrastructure.Ocr;
+using QuickTranslate.Infrastructure.Translation;
 using Xunit;
 
 namespace QuickTranslate.Tests.Infrastructure;
@@ -115,10 +119,11 @@ public class SettingsAsyncCompositionTests : IDisposable
     }
 
     [Fact]
-    public async Task StartAsync_WhenHardwareAccelerationEnabled_RebuildsOcrSessions()
+    public async Task StartAsync_WhenHardwareAccelerationEnabled_DoesNotInitializeOcr()
     {
+        bool engineResolved = false;
         var config = new ConfigurationBuilder().Build();
-        var host = Host.CreateDefaultBuilder()
+        using var host = Host.CreateDefaultBuilder()
             .ConfigureServices((ctx, services) =>
             {
                 services.AddInfrastructure(config);
@@ -126,17 +131,67 @@ public class SettingsAsyncCompositionTests : IDisposable
                 {
                     LoadTask = Task.FromResult(new AppSettings { UseHardwareAcceleration = true })
                 });
+                services.AddSingleton<PaddleOcrV6Engine>(_ =>
+                {
+                    engineResolved = true;
+                    throw new InvalidOperationException("OCR must initialize after the host has started.");
+                });
             })
             .Build();
 
         await host.StartAsync();
 
-        var engine = host.Services.GetService<QuickTranslate.Infrastructure.Ocr.PaddleOcrV6Engine>();
-        Assert.NotNull(engine);
+        Assert.False(engineResolved);
         var opts = host.Services.GetRequiredService<IOptions<AppSettings>>().Value;
         Assert.True(opts.UseHardwareAcceleration);
 
         await host.StopAsync();
-        host.Dispose();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AppHost_TranslationHandlerUsesSavedProxySetting(bool disableSystemProxy)
+    {
+        bool? useProxy = null;
+        HttpClient? requestClient = null;
+        var qwenClients = 0;
+        using var host = AppHost.Build(services =>
+        {
+            services.AddSingleton(new SettingsLoadState
+            {
+                LoadTask = Task.FromResult(new AppSettings { DisableSystemProxy = disableSystemProxy })
+            });
+            services.AddHttpClient(nameof(QwenMtTranslationProvider))
+                .ConfigureHttpClient(_ => qwenClients++);
+            services.AddHttpClient<CustomOpenAiTranslationProvider>()
+                .ConfigureHttpClient(client => requestClient = client)
+                .ConfigurePrimaryHttpMessageHandler(sp =>
+                {
+                    var handler = HttpProxyHelper.CreateHandler(sp.GetRequiredService<IOptions<AppSettings>>().Value);
+                    useProxy = handler.UseProxy;
+                    return handler;
+                });
+        });
+
+        Assert.Null(useProxy);
+        await host.StartAsync();
+        _ = host.Services.GetRequiredService<ITranslationRouter>();
+        var dispatcher = host.Services.GetRequiredService<ITranslationProvider>();
+        _ = dispatcher.Name; // L1/词典命中也需要名称，但不应启动网络连接池。
+        Assert.Null(useProxy);
+
+        var request = new TranslationRequest("word", null, "auto", "zh", TranslationMode.Word);
+        // 默认配置不完整，请求在发出 HTTP 前失败，但会通过实际分发器取得保存设置对应的客户端。
+        var error = await Assert.ThrowsAsync<TranslationException>(async () =>
+        {
+            await foreach (var _ in dispatcher.TranslateAsync(request, CancellationToken.None)) { }
+        });
+        Assert.Equal(TranslationErrorCode.ConfigurationRequired, error.ErrorCode);
+        Assert.Equal(!disableSystemProxy, useProxy);
+        Assert.Equal(0, qwenClients);
+        Assert.NotNull(requestClient);
+        Assert.Throws<ObjectDisposedException>(() => requestClient.CancelPendingRequests());
+        await host.StopAsync();
     }
 }

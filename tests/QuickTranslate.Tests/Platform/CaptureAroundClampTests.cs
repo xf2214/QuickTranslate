@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using NSubstitute;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Geometry;
@@ -10,6 +11,19 @@ public class CaptureAroundClampTests
 {
     private static readonly PhysicalRect Bounds1920 = new(0, 0, 1920, 1080);
     private static readonly MonitorId FixedMonitorId = new(new IntPtr(0x12345), @"\\.\DISPLAY1");
+
+    [Fact]
+    public void CopyRegion_InvalidDeviceContextsReportsBitBltFailure()
+    {
+        var region = new PhysicalRect(-320, 240, 32, 16);
+
+        var failure = Assert.Throws<InvalidOperationException>(() =>
+            GdiScreenCapture.CopyRegion(IntPtr.Zero, IntPtr.Zero, region));
+
+        var native = Assert.IsType<Win32Exception>(failure.InnerException);
+        Assert.Contains("BitBlt", failure.Message);
+        Assert.Contains($"Win32 error {native.NativeErrorCode}", failure.Message);
+    }
 
     private static MonitorInfo CreateMonitor(PhysicalRect bounds)
     {
@@ -33,6 +47,47 @@ public class CaptureAroundClampTests
         stub.TryGetMonitorFromPoint(Arg.Any<PhysicalPoint>()).Returns(monitor);
 
         return stub;
+    }
+
+    [Fact]
+    public void CenteredCapture_UsesAnchorMonitorWithoutEnumeratingDisplays()
+    {
+        var monitor = CreateMonitor(Bounds1920);
+        var anchor = new PhysicalPoint(40, 70);
+        var monitors = Substitute.For<IMonitorService>();
+        monitors.TryGetMonitorFromPoint(anchor).Returns(monitor);
+
+        var selected = new GdiScreenCapture(monitors).ResolveAnchorMonitor(anchor, new PhysicalSize(80, 60));
+
+        Assert.Equal(monitor, selected);
+        monitors.DidNotReceive().EnumerateMonitors();
+        monitors.DidNotReceive().TryGetPrimary();
+    }
+
+    [Fact]
+    public void CenteredCapture_InDesktopGapPrefersOverlappingDisplayToPrimary()
+    {
+        var primary = CreateMonitor(Bounds1920);
+        var secondaryBounds = new PhysicalRect(1920, 500, 1920, 1080);
+        var secondary = primary with
+        {
+            Id = new MonitorId(new IntPtr(2), @"\\.\DISPLAY2"),
+            DeviceName = @"\\.\DISPLAY2",
+            Bounds = secondaryBounds,
+            WorkArea = secondaryBounds,
+            IsPrimary = false
+        };
+        var anchor = new PhysicalPoint(2000, 450);
+        var monitors = Substitute.For<IMonitorService>();
+        monitors.TryGetMonitorFromPoint(anchor).Returns((MonitorInfo?)null);
+        monitors.EnumerateMonitors().Returns(new[] { primary, secondary });
+        monitors.TryGetPrimary().Returns(primary);
+
+        var selected = new GdiScreenCapture(monitors).ResolveAnchorMonitor(anchor, new PhysicalSize(180, 600));
+
+        Assert.Equal(secondary, selected);
+        monitors.Received(1).EnumerateMonitors();
+        monitors.DidNotReceive().TryGetPrimary();
     }
 
     [Fact]

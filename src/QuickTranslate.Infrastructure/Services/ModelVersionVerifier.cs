@@ -8,155 +8,175 @@ namespace QuickTranslate.Infrastructure.Services;
 
 public class ModelVersionVerifier
 {
-    private readonly IAppDataProvider _appDataProvider;
-    private readonly ILogger<ModelVersionVerifier> _logger;
+    private readonly Lazy<Task<Selection>> _selection;
 
     public ModelVersionVerifier(IAppDataProvider appDataProvider, ILogger<ModelVersionVerifier> logger)
+        : this(() => GetCandidateDirectories(appDataProvider), logger, FindBundledManifest)
     {
-        _appDataProvider = appDataProvider;
-        _logger = logger;
     }
 
-    public ModelVersionInfo? LoadedVersion { get; private set; }
-    public Dictionary<string, bool> Sha256Match { get; } = new();
-    public bool AllSha256Matched { get; private set; } = true;
-
-    public void Verify()
+    internal ModelVersionVerifier(Func<IReadOnlyList<string>> getCandidates, ILogger logger,
+        Func<string?>? findBundledManifest = null)
     {
-        try
-        {
-            var versionJsonPath = FindVersionJsonPath();
-            if (versionJsonPath == null)
-            {
-                _logger.LogWarning("[ModelVersion] version.json not found in any candidate directory");
-                return;
-            }
-
-            var json = File.ReadAllText(versionJsonPath);
-            var versionInfo = JsonSerializer.Deserialize<ModelVersionInfo>(json, new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true,
-                AllowTrailingCommas = true,
-                ReadCommentHandling = JsonCommentHandling.Skip
-            });
-
-            if (versionInfo == null)
-            {
-                _logger.LogWarning("[ModelVersion] Failed to deserialize version.json");
-                return;
-            }
-
-            LoadedVersion = versionInfo;
-
-            var modelsDir = Path.GetDirectoryName(versionJsonPath)!;
-            var detMatch = CheckSha256(versionInfo.Det, modelsDir);
-            var recMatch = CheckSha256(versionInfo.Rec, modelsDir);
-            var clsMatch = CheckSha256(versionInfo.Cls, modelsDir);
-
-            Sha256Match["det"] = detMatch;
-            Sha256Match["rec"] = recMatch;
-            Sha256Match["cls"] = clsMatch;
-
-            AllSha256Matched = detMatch && recMatch && clsMatch;
-
-            var shaStatus = AllSha256Matched ? "all matched" : "mismatch/missing";
-            _logger.LogInformation(
-                "[ModelVersion] det={DetVer} rec={RecVer} cls={ClsVer} (sha256: {ShaStatus})",
-                versionInfo.Det?.Version ?? "?",
-                versionInfo.Rec?.Version ?? "?",
-                versionInfo.Cls?.Version ?? "?",
-                shaStatus);
-
-            if (!AllSha256Matched)
-            {
-                _logger.LogWarning("[ModelVersion] SHA256 mismatch or model missing; fallback to MockOcrEngine");
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "[ModelVersion] Verification failed; continue with MockOcrEngine fallback");
-        }
+        _selection = new Lazy<Task<Selection>>(() => Task.Run(() => Select(getCandidates(), findBundledManifest?.Invoke(), logger)));
     }
 
-    private string? FindVersionJsonPath()
+    private Selection? CompletedSelection =>
+        _selection.IsValueCreated && _selection.Value.IsCompletedSuccessfully ? _selection.Value.Result : null;
+
+    public bool HasCompletedVerification => CompletedSelection != null;
+    public string? SelectedModelsDirectory => CompletedSelection?.Directory;
+    public ModelVersionInfo? LoadedVersion => CompletedSelection?.Version;
+    public IReadOnlyDictionary<string, bool> Sha256Match => CompletedSelection?.Hashes ?? EmptyHashes;
+    public bool AllSha256Matched => SelectedModelsDirectory != null && LoadedVersion != null;
+
+    private static readonly Dictionary<string, bool> EmptyHashes = new();
+
+    public void Verify() => _selection.Value.GetAwaiter().GetResult();
+
+    internal async Task<string?> VerifyAsync(CancellationToken ct = default)
+        => (await _selection.Value.WaitAsync(ct).ConfigureAwait(false)).Directory;
+
+    private static IReadOnlyList<string> GetCandidateDirectories(IAppDataProvider appDataProvider)
     {
-        var candidates = new List<string>
+        return [Path.Combine(appDataProvider.GetAppDataDirectory(), "models"), .. GetBundledDirectories()];
+    }
+
+    private static List<string> GetBundledDirectories()
+    {
+        var directories = new List<string>
         {
-            Path.Combine(AppContext.BaseDirectory, "models", "version.json"),
-            Path.Combine(_appDataProvider.GetAppDataDirectory(), "models", "version.json"),
-            Path.Combine(AppContext.BaseDirectory, "assets", "models", "version.json"),
-            @"E:\翻译\assets\models\version.json"
+            Path.Combine(AppContext.BaseDirectory, "assets", "models"),
+            Path.Combine(AppContext.BaseDirectory, "models")
         };
-
-        // 历史Bug：某个目录只有 version.json 而没有模型文件（例如旧 csproj 把
-        // version.json 复制到 bin\models\），若优先命中它，所有 onnx 均按“缺失”
-        // 处理 → 误报 mismatch。这里优先选择“同目录确实存在模型文件”的候选。
-        string? firstExisting = null;
-        foreach (var p in candidates)
+        if (Environment.GetEnvironmentVariable("QUICKTRANSLATE_DISABLE_DEV_MODEL_PATHS") != "1")
         {
-            if (!File.Exists(p)) continue;
-            if (firstExisting == null) firstExisting = p;
-            var dir = Path.GetDirectoryName(p)!;
-            if (File.Exists(Path.Combine(dir, "det.onnx")) || File.Exists(Path.Combine(dir, "rec.onnx")))
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            for (var depth = 0; dir != null && depth < 8; depth++, dir = dir.Parent)
             {
-                return p;
+                if (File.Exists(Path.Combine(dir.FullName, "QuickTranslate.sln")))
+                {
+                    directories.Add(Path.Combine(dir.FullName, "assets", "models"));
+                    break;
+                }
             }
         }
-        return firstExisting;
+        return directories;
     }
 
-    private bool CheckSha256(ModelAssetInfo? asset, string modelsDir)
+    internal static string? FindBundledManifest() => GetBundledDirectories()
+        .Select(dir => Path.Combine(dir, "version.json"))
+        .FirstOrDefault(File.Exists);
+
+    private static Selection Select(IReadOnlyList<string> candidates, string? bundledManifest, ILogger logger)
     {
-        if (asset == null) return true;
-        var expected = asset.Sha256 ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(expected))
+        ModelVersionInfo? pinnedVersion = null;
+        if (bundledManifest != null)
         {
-            return true;
-        }
-
-        var fileName = $"{asset.Name}.{asset.Format}";
-        var filePath = Path.Combine(modelsDir, fileName);
-        if (!File.Exists(filePath))
-        {
-            // 该目录没有此文件 ≠ 文件损坏：引擎会在多个候选目录中查找模型。
-            // 缺失只记录调试日志，不算校验失败（否则会误报 fallback 警告）。
-            _logger.LogDebug("[ModelVersion] {Asset} not present in {Dir}; skip sha check", asset.Name, modelsDir);
-            return true;
-        }
-
-        try
-        {
-            using var stream = File.OpenRead(filePath);
-            using var sha = SHA256.Create();
-            var hashBytes = sha.ComputeHash(stream);
-            var actual = Convert.ToHexString(hashBytes).ToLowerInvariant();
-            var match = string.Equals(actual, expected.Trim(), StringComparison.OrdinalIgnoreCase);
-            if (!match)
+            try { pinnedVersion = ReadManifest(bundledManifest); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
             {
-                _logger.LogWarning("[ModelVersion] {Asset} sha256 mismatch: expected={Expected} actual={Actual}",
-                    asset.Name, expected, actual);
+                logger.LogWarning(ex, "Could not read bundled OCR model manifest");
+                return new Selection(null, null, EmptyHashes);
             }
-            return match;
         }
-        catch (Exception ex)
+
+        string? legacyDirectory = null;
+        foreach (var dir in candidates)
         {
-            _logger.LogWarning(ex, "[ModelVersion] Failed to compute SHA256 for {Asset}", asset.Name);
-            return asset.Optional;
+            if (!RequiredFilesExist(dir)) continue;
+            var manifest = Path.Combine(dir, "version.json");
+            if (pinnedVersion == null && !File.Exists(manifest))
+            {
+                legacyDirectory ??= dir;
+                continue;
+            }
+
+            try
+            {
+                var version = pinnedVersion ?? ReadManifest(manifest);
+                var hashes = new Dictionary<string, bool>();
+                if (VerifyAssets(dir, version, hashes))
+                {
+                    logger.LogInformation("Verified OCR models in {ModelDir}", dir);
+                    return new Selection(dir, version, hashes);
+                }
+                logger.LogWarning("OCR model integrity check failed in {ModelDir}", dir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
+            {
+                logger.LogWarning(ex, "Could not verify OCR model files in {ModelDir}", dir);
+            }
         }
+
+        if (legacyDirectory != null)
+        {
+            logger.LogInformation("Using OCR model files without a manifest in {ModelDir}", legacyDirectory);
+        }
+        else
+        {
+            logger.LogWarning("No complete OCR model set found in the configured model directories");
+        }
+        return new Selection(legacyDirectory, null, EmptyHashes);
+    }
+
+    internal static bool RequiredFilesExist(string directory) =>
+        File.Exists(Path.Combine(directory, "det.onnx")) &&
+        File.Exists(Path.Combine(directory, "rec.onnx")) &&
+        File.Exists(Path.Combine(directory, "ppocr_keys.txt"));
+
+    internal static ModelVersionInfo ReadManifest(string path)
+    {
+        using var stream = File.OpenRead(path);
+        var manifest = JsonSerializer.Deserialize<ModelVersionInfo>(stream);
+        if (manifest?.SchemaVersion != 1)
+            throw new InvalidDataException("Unsupported OCR model manifest");
+        return manifest;
+    }
+
+    internal static bool VerifyAssets(string directory, ModelVersionInfo version, IDictionary<string, bool>? hashes = null)
+    {
+        bool det = VerifyAsset(Path.Combine(directory, "det.onnx"), version.Det, "det", "onnx");
+        bool rec = VerifyAsset(Path.Combine(directory, "rec.onnx"), version.Rec, "rec", "onnx");
+        bool keys = VerifyAsset(Path.Combine(directory, "ppocr_keys.txt"), version.Keys, "ppocr_keys", "txt");
+        string classifierPath = Path.Combine(directory, "cls.onnx");
+        bool cls = !File.Exists(classifierPath) || string.IsNullOrWhiteSpace(version.Cls?.Sha256) ||
+            VerifyAsset(classifierPath, version.Cls, "cls", "onnx");
+        if (hashes != null)
+        {
+            hashes["det"] = det;
+            hashes["rec"] = rec;
+            hashes["keys"] = keys;
+            hashes["cls"] = cls;
+        }
+        return det && rec && keys && cls;
+    }
+
+    internal static bool VerifyAsset(string path, ModelAssetInfo? asset, string name, string format)
+    {
+        if (asset?.Name != name || asset.Format != format ||
+            asset.Sha256 is not { Length: 64 } expected || !expected.All(Uri.IsHexDigit) ||
+            !File.Exists(path))
+            return false;
+
+        using var stream = File.OpenRead(path);
+        var actual = Convert.ToHexString(SHA256.HashData(stream));
+        return string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase);
     }
 
     public string GetSummaryText()
     {
-        if (LoadedVersion == null) return "version.json 未加载";
-        var det = LoadedVersion.Det;
-        var rec = LoadedVersion.Rec;
-        var cls = LoadedVersion.Cls;
-        return
-            $"det: {det?.Name} v{det?.Version} (sha256 match: {Sha256Match.GetValueOrDefault("det", false)})\n" +
-            $"rec: {rec?.Name} v{rec?.Version} (sha256 match: {Sha256Match.GetValueOrDefault("rec", false)})\n" +
-            $"cls: {cls?.Name} v{cls?.Version} (sha256 match: {Sha256Match.GetValueOrDefault("cls", false)})\n" +
-            $"{LoadedVersion.Note}";
+        var selected = CompletedSelection;
+        if (selected == null) return "正在检查 OCR 模型";
+        if (selected.Directory == null) return "没有可用的 OCR 模型文件";
+        if (selected.Version == null) return "OCR 模型没有版本清单";
+        return $"det: {selected.Version.Det?.Version}\n" +
+            $"rec: {selected.Version.Rec?.Version}\n" +
+            $"keys: {selected.Version.Keys?.Version}\n" +
+            selected.Version.Note;
     }
+
+    private sealed record Selection(string? Directory, ModelVersionInfo? Version, IReadOnlyDictionary<string, bool> Hashes);
 }
 
 public class ModelVersionInfo
@@ -164,6 +184,7 @@ public class ModelVersionInfo
     [JsonPropertyName("schemaVersion")] public int SchemaVersion { get; set; }
     [JsonPropertyName("det")] public ModelAssetInfo? Det { get; set; }
     [JsonPropertyName("rec")] public ModelAssetInfo? Rec { get; set; }
+    [JsonPropertyName("keys")] public ModelAssetInfo? Keys { get; set; }
     [JsonPropertyName("cls")] public ModelAssetInfo? Cls { get; set; }
     [JsonPropertyName("note")] public string? Note { get; set; }
 }
@@ -174,5 +195,6 @@ public class ModelAssetInfo
     [JsonPropertyName("format")] public string? Format { get; set; }
     [JsonPropertyName("version")] public string? Version { get; set; }
     [JsonPropertyName("sha256")] public string? Sha256 { get; set; }
+    [JsonPropertyName("url")] public string? Url { get; set; }
     [JsonPropertyName("optional")] public bool Optional { get; set; }
 }

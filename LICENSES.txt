@@ -1,6 +1,5 @@
 ====================================================================
 QuickTranslate - Third-Party Licenses
-生成时间: <2026-08-11>
 ====================================================================
 
 1) .NET Runtime (Microsoft.NETCore.App)
@@ -25,12 +24,12 @@ QuickTranslate - Third-Party Licenses
    - https://github.com/dotnet/runtime/blob/main/LICENSE.TXT
 
 5) PP-OCRv6 Models (ONNX format)
-   - 版本: PP-OCRv6 medium（百度 PaddleOCR）
+   - 版本: PP-OCRv6 Small（百度 PaddleOCR）
    - 许可证: Apache-2.0
    - https://github.com/PaddlePaddle/PaddleOCR/blob/release/3.0/LICENSE
-   - ONNX 转换版来源: https://github.com/HoVDuc/ppocrv5-onnx (Release v1.1.0)
-   - 配套字典 ppocr_keys.txt 为 18708 字符版（由 rec 模型 inference.yml 提取），
-     见 docs/ocr-models-and-custom-llm.md。
+   - 检测与识别模型来自 PaddlePaddle/PP-OCRv6_small_det_onnx 和
+     PaddlePaddle/PP-OCRv6_small_rec_onnx。配套字符表来自 HoVDuc/ppocrv5-onnx v1.1.0。
+     具体来源、版本与校验值见随包的 assets/models/version.json。
 
 6) ONNX Runtime (Microsoft.ML.OnnxRuntime)
    - 版本: 1.20.x
@@ -50,3 +49,28 @@ QuickTranslate - Third-Party Licenses
 9) NSubstitute (Test)
    - 仅测试使用：BSD 3-Clause
    - https://github.com/nsubstitute/NSubstitute/blob/main/LICENSE.txt
+
+10) ECDICT (dictionaries/ecdict-lite.packed)
+    https://github.com/skywind3000/ECDICT
+
+MIT License
+
+Copyright (c) 2025 Linwei
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

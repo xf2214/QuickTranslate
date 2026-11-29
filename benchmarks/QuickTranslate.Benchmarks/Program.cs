@@ -49,7 +49,7 @@ public static class Program
         Console.WriteLine($"  {metrics.Count} metric groups collected:");
         foreach (var m in metrics)
         {
-            Console.WriteLine($"    - {m.Name}: P50={FormatNumber(m.P50)}{m.Unit}, P95={FormatNumber(m.P95)}{m.Unit} (N={m.SampleCount})");
+            Console.WriteLine($"    - {m.Name}: P50={FormatNumber(m.P50, m.Unit)}, P95={FormatNumber(m.P95, m.Unit)} (N={FormatSampleCount(m)})");
         }
         Console.WriteLine();
 
@@ -96,16 +96,21 @@ public static class Program
         return Directory.GetCurrentDirectory();
     }
 
-    private static string FormatNumber(double v)
+    private static string FormatNumber(double? value, string unit = "")
     {
+        if (value is not double v)
+            return "N/A";
         if (Math.Abs(v) >= 1000)
-            return v.ToString("F0");
+            return v.ToString("F0") + unit;
         if (Math.Abs(v) >= 100)
-            return v.ToString("F1");
+            return v.ToString("F1") + unit;
         if (Math.Abs(v) >= 1)
-            return v.ToString("F2");
-        return v.ToString("F4");
+            return v.ToString("F2") + unit;
+        return v.ToString("F4") + unit;
     }
+
+    private static string FormatSampleCount(BenchmarkMetric metric) =>
+        metric.AttemptCount is int attempts ? $"{metric.SampleCount}/{attempts}" : $"{metric.SampleCount}";
 
     private static void WriteMarkdown(string path, BenchmarkReport report)
     {
@@ -133,20 +138,20 @@ public static class Program
 
         sb.AppendLine("## Metrics (P50 / P95)");
         sb.AppendLine();
-        sb.AppendLine("| Metric | Unit | P50 | P95 | N samples | Notes |");
+        sb.AppendLine("| Metric | Unit | P50 | P95 | Samples / attempts | Notes |");
         sb.AppendLine("|---|---|---:|---:|---:|---|");
         foreach (var m in report.Metrics)
         {
-            sb.AppendLine($"| {m.Name} | {m.Unit} | {FormatNumber(m.P50)} | {FormatNumber(m.P95)} | {m.SampleCount} | {m.Notes} |");
+            sb.AppendLine($"| {m.Name} | {m.Unit} | {FormatNumber(m.P50)} | {FormatNumber(m.P95)} | {FormatSampleCount(m)} | {m.Notes} |");
         }
         sb.AppendLine();
 
         sb.AppendLine("## Notes");
         sb.AppendLine();
-        sb.AppendLine("- 手工采集（Mock OCR/Network），TTFT 不适用");
-        sb.AppendLine("- OCR 阶段使用 Mock 固定 100ms Task.Delay（BenchFakeOcrEngine），不涉及真实模型推理");
-        sb.AppendLine("- 翻译阶段使用 StubTranslationRouter 同步返回，不涉及网络请求");
-        sb.AppendLine("- P50/P95 基于各样本的排序百分位计算（Math.Ceiling(p/100*N) - 1）");
+        sb.AppendLine("- 预览和最终选框分别统计。最终选框包含真实本地 OCR 与选择逻辑，使用内存合成画面，不采集桌面");
+        sb.AppendLine("- 样本数小于尝试数表示存在超时、识别失败或选框未命中鼠标。百分位只统计成功样本，全失败显示 N/A");
+        sb.AppendLine("- 翻译使用模拟结果，TTFT 不适用。取消指标使用模拟 OCR");
+        sb.AppendLine("- P50/P95 使用最近秩法计算");
         sb.AppendLine("- Idle 指标：采样期间无用户活动，进程工作集与 CPU 占比（Nproc 归一化）");
 
         File.WriteAllText(path, sb.ToString(), Encoding.UTF8);

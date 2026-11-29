@@ -13,8 +13,9 @@ namespace QuickTranslate.Infrastructure.Translation;
 
 public class QwenMtOptions
 {
+    public const string DefaultBaseAddress = "https://dashscope.aliyuncs.com/compatible-mode/v1";
     /// <summary>Qwen-MT OpenAI 兼容端点基地址，真实请求 POST {BaseAddress}/chat/completions。</summary>
-    public string BaseAddress { get; set; } = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+    public string BaseAddress { get; set; } = DefaultBaseAddress;
     public string ApiKey { get; set; } = "";
     public Dictionary<TranslationQuality, string> ModelMap { get; set; } = new()
     {
@@ -24,8 +25,7 @@ public class QwenMtOptions
     };
     public TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    // 默认 false：配置了 API Key 就走真实 API；仅测试/演示显式打开。
-    // 未配置 Key 时 provider 内部仍自动降级 Mock，不依赖此开关。
+    // 独立构造的测试/演示可显式打开，桌面应用使用真实 Provider。
     public bool MockMode { get; set; } = false;
     public int MockChunkCount { get; set; } = 4;
     public int MockChunkIntervalMs { get; set; } = 80;
@@ -50,8 +50,8 @@ internal class QwenMtTranslationOptions
 }
 
 /// <summary>
-/// Qwen-MT 官方请求体：messages 有且仅有一条 user 消息（content 为待翻译文本），
-/// 语种通过 translation_options 传递（非 OpenAI 标准参数，HTTP 调用时作顶层参数）。
+/// Qwen-MT 只接受一条 user 消息。文本块通过 translation_options 设置语种，
+/// 单词模式通过自定义提示词同时指定语种和词典条目格式。
 /// </summary>
 internal class QwenMtRequestBody
 {
@@ -62,17 +62,21 @@ internal class QwenMtRequestBody
     public List<QwenMtMessage> Messages { get; set; } = new();
 
     [JsonPropertyName("translation_options")]
-    public QwenMtTranslationOptions TranslationOptions { get; set; } = new();
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public QwenMtTranslationOptions? TranslationOptions { get; set; }
 }
 
-public class QwenMtTranslationProvider : ITranslationProvider
+public class QwenMtTranslationProvider : ITranslationProvider, IDisposable
 {
     private readonly HttpClient _httpClient;
     private readonly IOptions<QwenMtOptions> _opts;
     private readonly ILogger<QwenMtTranslationProvider> _logger;
     private readonly IOptions<AppSettings>? _appSettings;
 
-    public string Name => "Qwen-MT";
+    internal const string ProviderName = "Qwen-MT";
+    public string Name => ProviderName;
+
+    public void Dispose() => _httpClient.Dispose();
 
     public QwenMtTranslationProvider(
         HttpClient httpClient,
@@ -88,15 +92,13 @@ public class QwenMtTranslationProvider : ITranslationProvider
 
     // API Key 实时读取 AppSettings 单例（设置窗口保存后就地更新），与 CustomOpenAi 一致；
     // 未注入 AppSettings（如旧测试直接构造）时回退到 QwenMtOptions 首次解析快照。
-    private string EffectiveApiKey => _appSettings != null
-        ? (_appSettings.Value.ResolvedApiKey ?? string.Empty).Trim()
-        : _opts.Value.ApiKey;
-
     public async IAsyncEnumerable<TranslationChunk> TranslateAsync(
         TranslationRequest req,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        if (_opts.Value.MockMode || string.IsNullOrWhiteSpace(EffectiveApiKey))
+        ct.ThrowIfCancellationRequested();
+        var opts = _opts.Value;
+        if (_appSettings is null && opts.MockMode)
         {
             await foreach (var c in MockStream(req, ct))
             {
@@ -105,7 +107,17 @@ public class QwenMtTranslationProvider : ITranslationProvider
             yield break;
         }
 
-        await foreach (var c in RealHttpTranslateAsync(req, ct))
+        var config = _appSettings?.Value.CaptureTranslationRequestSettings();
+        if (config is not null && config.Settings.Provider != TranslationProviderKind.QwenMt)
+            throw TranslationException.ConfigurationRequired("翻译服务已切换，请重试");
+        if (config is not null && config.ApiKeyScope is null)
+            throw TranslationException.ConfigurationRequired("缺少此服务的 API Key，请打开设置填写");
+
+        var endpoint = ChatCompletionsEndpoint.ForRequest(opts.BaseAddress, authenticated: true);
+        var apiKey = ChatCompletionsEndpoint.NormalizeApiKey(config is null ? opts.ApiKey : config.ApiKey);
+        ChatCompletionsEndpoint.ValidateApiKey(apiKey, TranslationProviderKind.QwenMt, endpoint, config?.ApiKeyScope);
+
+        await foreach (var c in RealHttpTranslateAsync(req, opts, endpoint, apiKey, ct))
         {
             yield return c;
         }
@@ -185,24 +197,30 @@ public class QwenMtTranslationProvider : ITranslationProvider
         return result;
     }
 
-    internal async IAsyncEnumerable<TranslationChunk> RealHttpTranslateAsync(
-        TranslationRequest req, [EnumeratorCancellation] CancellationToken ct)
+    private async IAsyncEnumerable<TranslationChunk> RealHttpTranslateAsync(
+        TranslationRequest req, QwenMtOptions opts, Uri endpoint, string apiKey, [EnumeratorCancellation] CancellationToken ct)
     {
-        var opts = _opts.Value;
-        var apiKey = EffectiveApiKey;
         var model = opts.ModelMap.TryGetValue(req.Quality, out var selected) ? selected : opts.ModelMap[TranslationQuality.Fast];
+        var sourceLang = MapToApiLanguage(req.SourceLanguage);
+        var targetLang = MapToApiLanguage(req.TargetLanguage);
+        var isWord = req.Mode == TranslationMode.Word;
+        // https://www.alibabacloud.com/help/en/model-studio/machine-translation#custom-prompts
+        var content = isWord
+            ? WordTranslationPrompt.Build(req, sourceLang, targetLang == "Chinese" ? "Simplified Chinese" : targetLang)
+                + $"\n\nSource text:\n{req.Text}"
+            : req.Text;
         var body = new QwenMtRequestBody
         {
             Model = model,
-            Messages = new List<QwenMtMessage> { new() { Role = "user", Content = req.Text } },
-            TranslationOptions = new QwenMtTranslationOptions
+            Messages = new List<QwenMtMessage> { new() { Role = "user", Content = content } },
+            TranslationOptions = isWord ? null : new QwenMtTranslationOptions
             {
-                SourceLang = MapToApiLanguage(req.SourceLanguage),
-                TargetLang = MapToApiLanguage(req.TargetLanguage)
+                SourceLang = sourceLang,
+                TargetLang = targetLang,
             }
         };
         // Qwen-MT keeps its dedicated, non-streaming protocol.
-        using var request = new HttpRequestMessage(HttpMethod.Post, ChatCompletionsEndpoint.Normalize(opts.BaseAddress));
+        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
         request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
         await foreach (var chunk in TranslationHttp.SendAsync(_httpClient, request, opts.Timeout, ct).ConfigureAwait(false))

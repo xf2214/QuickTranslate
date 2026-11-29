@@ -1,3 +1,6 @@
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -5,6 +8,7 @@ using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Cache;
 using QuickTranslate.Core.Geometry;
 using QuickTranslate.Core.Translation;
+using QuickTranslate.Infrastructure;
 using QuickTranslate.Infrastructure.AppData;
 using QuickTranslate.Infrastructure.Cache;
 using QuickTranslate.Infrastructure.Services;
@@ -139,5 +143,38 @@ public class CacheCleanupServiceTests : IDisposable
 
         var retrieved = await cache.TryGetAsync("en|zh-CN|0|hello");
         Assert.Null(retrieved);
+    }
+
+    [Fact]
+    public async Task CleanupAsync_WhenSqliteDeleteFails_ReportsThatTranslationsRemain()
+    {
+        var path = Path.Combine(_appDataDir, "translate_cache_v1.db");
+        using var cache = new SqliteTranslationCache(path, 100, NullLogger<SqliteTranslationCache>.Instance);
+        await cache.AddAsync("auto|zh|1|sample", new TranslationResult("auto|zh|1|sample", "sample", "示例"));
+        using var external = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString());
+        external.Open();
+        using var command = external.CreateCommand();
+        command.CommandText = "CREATE TRIGGER block_clear BEFORE DELETE ON translation_cache BEGIN SELECT RAISE(ABORT, 'write refused'); END;";
+        command.ExecuteNonQuery();
+        var service = new CacheCleanupService(_mockProvider, _logger, cache);
+
+        var result = await service.CleanupAsync();
+
+        Assert.False(result.L2Cleared);
+        Assert.Equal(1, await cache.GetCountAsync());
+    }
+
+    [Fact]
+    public async Task Infrastructure_CacheManagementIsAvailableEvenWhenCacheCannotBeOpened()
+    {
+        var services = new ServiceCollection();
+        services.AddInfrastructure(new ConfigurationBuilder().Build());
+        services.AddSingleton(_mockProvider);
+        services.AddSingleton<ITranslationL2Cache>(_ => throw new IOException("simulated cache open failure"));
+        using var provider = services.BuildServiceProvider();
+
+        var service = provider.GetRequiredService<ICacheCleanupService>();
+
+        Assert.False((await service.CleanupAsync()).L2Cleared);
     }
 }

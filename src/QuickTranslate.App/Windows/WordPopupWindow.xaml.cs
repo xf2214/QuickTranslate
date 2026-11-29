@@ -3,7 +3,6 @@ using System.Windows;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
-using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using Microsoft.Extensions.Logging;
@@ -41,20 +40,6 @@ public partial class WordPopupWindow : Window, IFadeOutHideable, IPhysicalPlacem
     }
     private static readonly ILogger _logger = LoggingInteractionCoordinatorFactory.CreateLogger<WordPopupWindow>();
 
-    // Apple 风格配色（与 XAML 保持一致）；Freeze 后免去变更跟踪与跨线程检查开销
-    private static readonly SolidColorBrush PrimaryTextBrush = Frozen(System.Windows.Media.Color.FromRgb(0x1C, 0x1C, 0x1E));
-    private static readonly SolidColorBrush SecondaryTextBrush = Frozen(System.Windows.Media.Color.FromRgb(0x8E, 0x8E, 0x93));
-    private static readonly SolidColorBrush PosBrush = Frozen(System.Windows.Media.Color.FromRgb(0x00, 0x7A, 0xFF));
-    private static readonly SolidColorBrush ErrorTextBrush = Frozen(System.Windows.Media.Color.FromRgb(0xFF, 0x3B, 0x30));
-    private static readonly SolidColorBrush CopiedFeedbackBrush = Frozen(System.Windows.Media.Color.FromRgb(0x34, 0xC7, 0x59));
-
-    private static SolidColorBrush Frozen(System.Windows.Media.Color color)
-    {
-        var brush = new SolidColorBrush(color);
-        brush.Freeze();
-        return brush;
-    }
-
     public DipRect LastLayoutDipRect { get; private set; }
 
     private SelectionResult? _lastSelection;
@@ -65,6 +50,7 @@ public partial class WordPopupWindow : Window, IFadeOutHideable, IPhysicalPlacem
     private ITextToSpeechService? _textToSpeech;
     private string? _speechLanguage;
     private DispatcherTimer? _copyFeedbackTimer;
+    private readonly PopupAutoHideController _autoHide;
     private bool _detailed = true;
 
     public WordPopupWindow()
@@ -89,7 +75,7 @@ public partial class WordPopupWindow : Window, IFadeOutHideable, IPhysicalPlacem
         };
 
         // 显示策略：翻译结果 5 秒后自动消失（用户点击交互则常驻）
-        PopupAutoHide.Attach(this, TimeSpan.FromSeconds(5));
+        _autoHide = PopupAutoHide.Attach(this, TimeSpan.FromSeconds(5));
     }
 
     public void ApplyDisplayMode(bool detailed)
@@ -140,26 +126,35 @@ public partial class WordPopupWindow : Window, IFadeOutHideable, IPhysicalPlacem
 
     public void ApplyContent(SelectionResult sel, TranslationResult trans)
     {
+        ResetStyle();
         _lastSelection = sel;
         _lastTranslation = trans;
-
-        ResetStyle();
-
-        // _displayText 始终是 ForWord 的原始格式化输出（供复制/TTS 使用，不随富文本样式改变）
         _displayText = TranslationDisplayFormatter.ForWord(trans.TargetText, trans.FromDictionary);
 
-        if (trans.FromDictionary)
+        var view = trans.FromDictionary
+            ? DictionaryStructuredView.Parse(trans.TargetText)
+            : DictionaryStructuredView.TryParseOnline(_displayText);
+
+        WordHeader.Text = sel.Text ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(view?.Phonetic))
         {
-            // 词典命中：用结构化视图做富文本渲染，头行合并音标，正文按行着色
-            var view = DictionaryStructuredView.Parse(trans.TargetText);
-            RenderWordHeader(sel.Text ?? string.Empty, view.Phonetic);
-            RenderDictionaryBody(view);
+            WordHeader.Inlines.Add(new Run("  /" + view.Phonetic + "/")
+            {
+                FontSize = 13,
+                FontWeight = FontWeights.Normal,
+                Foreground = PopupChrome.SecondaryText,
+            });
+        }
+
+        if (view is null)
+        {
+            TranslationText.Text = _displayText;
         }
         else
         {
-            // 非词典：保持原有纯文本呈现（单一前景色），避免样式残留
-            RenderPlainHeader(sel.Text ?? string.Empty);
-            RenderPlainBody(_displayText);
+            DefinitionRows.ItemsSource = view.Lines;
+            DefinitionRows.Visibility = Visibility.Visible;
+            TranslationText.Visibility = Visibility.Collapsed;
         }
 
         if (_detailed)
@@ -178,147 +173,32 @@ public partial class WordPopupWindow : Window, IFadeOutHideable, IPhysicalPlacem
                 PopupChrome.SetMeta(MetaDot, MetaText, PopupChrome.SecondaryText, "在线");
             }
         }
-        else
-        {
-            MetaRow.Visibility = Visibility.Collapsed;
-        }
-    }
-
-    // 头部：单词(18px Bold #1C1C1E) + 音标(13px Regular #8E8E93，斜杠包裹，去括号)
-    private void RenderWordHeader(string word, string? phonetic)
-    {
-        WordHeader.Inlines.Clear();
-        // 先清空 Text 属性，避免 Inlines 与 Text 互斥导致的残留
-        WordHeader.Text = string.Empty;
-        WordHeader.Inlines.Add(new Run(word)
-        {
-            FontSize = 18,
-            FontWeight = FontWeights.Bold,
-            Foreground = PrimaryTextBrush,
-        });
-        if (!string.IsNullOrWhiteSpace(phonetic))
-        {
-            WordHeader.Inlines.Add(new Run("  /" + phonetic + "/")
-            {
-                FontSize = 13,
-                FontWeight = FontWeights.Normal,
-                Foreground = SecondaryTextBrush,
-            });
-        }
-    }
-
-    private void RenderPlainHeader(string word)
-    {
-        WordHeader.Inlines.Clear();
-        WordHeader.Text = word;
-    }
-
-    private void RenderPlainBody(string text)
-    {
-        TranslationText.Inlines.Clear();
-        TranslationText.Text = text;
-        TranslationText.Foreground = PrimaryTextBrush;
-    }
-
-    // 正文：每行按 序号(11px #8E8E93) + 词性(13px SemiBold #007AFF) + 领域标签(13px #8E8E93) + 释义(14px #1C1C1E)
-    private void RenderDictionaryBody(DictionaryStructuredView view)
-    {
-        TranslationText.Inlines.Clear();
-        TranslationText.Text = string.Empty;
-        TranslationText.Foreground = PrimaryTextBrush;
-
-        if (view.Lines.Count == 0) return;
-
-        bool shouldNumber = view.ShouldNumberLines;
-        int number = 1;
-        for (int i = 0; i < view.Lines.Count; i++)
-        {
-            var line = view.Lines[i];
-            if (i > 0) TranslationText.Inlines.Add(new LineBreak());
-
-            if (line.IsTruncationMarker)
-            {
-                // 截断省略号：灰色，与序号同色，保持紧凑
-                TranslationText.Inlines.Add(new Run(line.Body)
-                {
-                    FontSize = 14,
-                    Foreground = SecondaryTextBrush,
-                });
-                continue;
-            }
-
-            if (shouldNumber)
-            {
-                TranslationText.Inlines.Add(new Run($"{number}. ")
-                {
-                    FontSize = 11,
-                    Foreground = SecondaryTextBrush,
-                });
-                number++;
-            }
-
-            if (!string.IsNullOrEmpty(line.PosTag))
-            {
-                TranslationText.Inlines.Add(new Run(line.PosTag + " ")
-                {
-                    FontSize = 13,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = PosBrush,
-                });
-            }
-
-            if (!string.IsNullOrEmpty(line.DomainTag))
-            {
-                TranslationText.Inlines.Add(new Run(line.DomainTag)
-                {
-                    FontSize = 13,
-                    Foreground = SecondaryTextBrush,
-                });
-                if (!string.IsNullOrEmpty(line.Body))
-                {
-                    TranslationText.Inlines.Add(new Run(" ")
-                    {
-                        FontSize = 14,
-                        Foreground = PrimaryTextBrush,
-                    });
-                }
-            }
-
-            if (!string.IsNullOrEmpty(line.Body))
-            {
-                // 领域标签已处理空格，此处直接追加剩余正文
-                TranslationText.Inlines.Add(new Run(line.Body)
-                {
-                    FontSize = 14,
-                    Foreground = PrimaryTextBrush,
-                });
-            }
-        }
     }
 
     public void ShowError(string shortMessage)
     {
-        // 清理富文本残留，避免复用时旧 Inlines 串色
-        WordHeader.Inlines.Clear();
-        WordHeader.Text = string.Empty;
-        TranslationText.Inlines.Clear();
-        TranslationText.Text = string.Empty;
-        TranslationText.Foreground = ErrorTextBrush;
-        TranslationText.Text = shortMessage;
+        ResetStyle();
         WordHeader.Visibility = Visibility.Collapsed;
-        MetaRow.Visibility = Visibility.Collapsed;
+        TranslationText.Foreground = PopupChrome.DangerRed;
+        TranslationText.Text = shortMessage;
+        CopyButton.IsEnabled = false;
     }
 
     public void ResetStyle()
     {
-        // 清理上一次富文本的 Inlines 与颜色，避免复用窗口时样式串台（窗口实例跨多次 Show 复用）
-        WordHeader.Inlines.Clear();
+        _lastSelection = null;
+        _lastTranslation = null;
+        _displayText = string.Empty;
         WordHeader.Text = string.Empty;
-        TranslationText.Inlines.Clear();
         TranslationText.Text = string.Empty;
-        TranslationText.Foreground = PrimaryTextBrush;
+        TranslationText.Foreground = PopupChrome.PrimaryText;
+        TranslationText.Visibility = Visibility.Visible;
         WordHeader.Visibility = Visibility.Visible;
         MetaRow.Visibility = Visibility.Collapsed;
+        DefinitionRows.ItemsSource = null;
+        DefinitionRows.Visibility = Visibility.Collapsed;
+        CopyButton.IsEnabled = true;
+
         // 重置复制反馈，避免复用时绿色/已复制状态串台
         _copyFeedbackTimer?.Stop();
         PopupChrome.ApplyCopyFeedback(CopyButton, _detailed, false);
@@ -328,6 +208,9 @@ public partial class WordPopupWindow : Window, IFadeOutHideable, IPhysicalPlacem
     /// <summary>带淡出退场的隐藏（自动隐藏/服务收起链路统一入口）。</summary>
     public void HideWithFade()
     {
+        if (!IsVisible)
+            return;
+
         // 弹窗消失即联动藏选区：Dismiss/超时/服务收起全走这里，选区不等 3s 自动隐藏
         Dismissed?.Invoke(this, EventArgs.Empty);
         PopupTransition.PlayExit(this, RootBorder);
@@ -337,7 +220,11 @@ public partial class WordPopupWindow : Window, IFadeOutHideable, IPhysicalPlacem
     public event EventHandler? Dismissed;
 
     /// <summary>窗口已可见时被复用（新译文顶替）：取消进行中的退场动画并复播进场。</summary>
-    public void ReplayEntry() => PopupTransition.PlayEntry(RootBorder);
+    public void ReplayEntry()
+    {
+        _autoHide.OnShown(IsMouseOver);
+        PopupTransition.PlayEntry(RootBorder);
+    }
 
     private void OnButtonPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
@@ -443,14 +330,11 @@ public partial class WordPopupWindow : Window, IFadeOutHideable, IPhysicalPlacem
 
     /// <summary>
     /// 以当前窗口宽度对内容做无限高测量，返回真实所需内容高度（DIP）。
-    /// 服务层在 ApplyContent 之后调用：用真实测量校正估算高度，
-    /// 兜住结构化词典视图/元信息行等动态布局与静态常数的偏差（防底部按钮裁切的最终防线）。
+    /// 服务层用真实高度定位窗口，空间不足时由释义区滚动。
     /// </summary>
     public double MeasureDesiredContentHeight()
     {
-        double width = double.IsFinite(ActualWidth) && ActualWidth > 0 ? ActualWidth : Width;
-        RootBorder.UpdateLayout();
-        RootBorder.Measure(new System.Windows.Size(width, double.PositiveInfinity));
+        RootBorder.Measure(new System.Windows.Size(Width, double.PositiveInfinity));
         return RootBorder.DesiredSize.Height;
     }
 

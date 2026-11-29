@@ -47,12 +47,16 @@ public class BlockRetryCoordinator
         int bandHalf = DpiScale.Px(FocusBandHalfHeight, dpiY);
         int edgeRetry = DpiScale.Px(opts.BlockEdgeRetryThreshold, dpiY);
 
+        OcrLayoutResult ocr;
+        BlockSelectionResult block;
+        PhysicalRect captureRegion;
         using (var frame = await Capture.CaptureAroundAsync(anchor, size, ct).ConfigureAwait(false))
         {
             count++;
             var band = MakeBand(anchor, bandHalf);
-            var ocr = await Ocr.RecognizeAsync(frame, band, ct).ConfigureAwait(false);
-            var block = Selector.SelectBlock(ocr, anchor, opts);
+            ocr = await Ocr.RecognizeAsync(frame, band, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            block = Selector.SelectBlock(ocr, anchor, opts);
 
             // 触带扩展：块生长到焦点带边缘说明带外同一截图里还有未识别的行。
             // 直接加宽焦点带对原帧再识别（无需重抓截图，省去截图+det 开销），
@@ -71,16 +75,20 @@ public class BlockRetryCoordinator
 
                 int newHalf = (int)Math.Round(bandHalf * BandExpansionFactor);
                 var newBand = MakeBand(anchor, newHalf);
+                var expandedOcr = await Ocr.RecognizeAsync(frame, newBand, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                var expandedBlock = Selector.SelectBlock(expandedOcr, anchor, opts);
+                if (expandedBlock.NoBlockFound) break;
 
                 bandHalf = newHalf;
                 band = newBand;
-                ocr = await Ocr.RecognizeAsync(frame, band, ct).ConfigureAwait(false);
-                block = Selector.SelectBlock(ocr, anchor, opts);
+                ocr = expandedOcr;
+                block = expandedBlock;
             }
 
             if (block.NoBlockFound) return (ocr, block, count);
 
-            var captureRegion = frame.Region;
+            captureRegion = frame.Region;
             bool touchTop = block.UnionBox.Top - captureRegion.Top < edgeRetry;
             bool touchBottom = captureRegion.Bottom - block.UnionBox.Bottom < edgeRetry;
             // 左右触边只在锚点行本身被截断时才值得重抓：
@@ -108,10 +116,14 @@ public class BlockRetryCoordinator
         using (var frame2 = await Capture.CaptureAroundAsync(anchor, size, ct).ConfigureAwait(false))
         {
             count++;
+            ct.ThrowIfCancellationRequested();
+            if (frame2.Region == captureRegion) return (ocr, block, count);
+
             var band2 = MakeBand(anchor, bandHalf);
             var ocr2 = await Ocr.RecognizeAsync(frame2, band2, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
             var blk2 = Selector.SelectBlock(ocr2, anchor, opts);
-            return (ocr2, blk2, count);
+            return blk2.NoBlockFound ? (ocr, block, count) : (ocr2, blk2, count);
         }
     }
 
@@ -203,6 +215,9 @@ public class BlockRetryCoordinator
         public Task<OcrLayoutResult> RecognizeAsync(
             ScreenFrame frame, PhysicalRect? focusBand, CancellationToken ct = default, bool forceCpu = false) =>
             Task.Run(() => _inner.RecognizeAsync(frame, focusBand, ct, forceCpu), ct);
+
+        public Task<OcrLayoutResult> RecognizeSelectionAsync(ScreenFrame frame, CancellationToken ct = default) =>
+            Task.Run(() => _inner.RecognizeSelectionAsync(frame, ct), ct);
     }
 
 }

@@ -1,23 +1,28 @@
 using System.Net;
 using System.Text;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using QuickTranslate.Core.Abstractions;
+using QuickTranslate.Core.Cache;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Core.Translation;
+using QuickTranslate.Infrastructure;
 using QuickTranslate.Infrastructure.Translation;
+using QuickTranslate.Infrastructure.Cache;
 using Xunit;
 
 namespace QuickTranslate.Tests.Translation;
 
 public class CustomOpenAiProviderTests
 {
-    private static AppSettings ConfiguredSettings(string baseUrl = "https://mock.test.local/v1", string model = "gpt-test") => new()
+    private static AppSettings ConfiguredSettings(string baseUrl = "https://mock.test.local/v1", string model = "gpt-test")
     {
-        CustomLlmBaseUrl = baseUrl,
-        CustomLlmModel = model,
-        ResolvedApiKey = "sk-test"
-    };
+        var settings = new AppSettings { CustomLlmBaseUrl = baseUrl, CustomLlmModel = model };
+        settings.SetResolvedApiKey("sk-test", settings.TranslationProvider, ChatCompletionsEndpoint.Normalize(baseUrl));
+        return settings;
+    }
 
     private static CustomOpenAiTranslationProvider CreateProvider(
         AppSettings settings,
@@ -42,6 +47,44 @@ public class CustomOpenAiProviderTests
     }
 
     [Fact]
+    public async Task Dispatcher_EarlyStreamExitReleasesClientAndReusesHandlerForNextRequest()
+    {
+        var clients = new List<HttpClient>();
+        int handlerCount = 0;
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IOptions<AppSettings>>(Options.Create(ConfiguredSettings()));
+        services.AddTranslationProvider(new ConfigurationBuilder().Build());
+        services.AddHttpClient(nameof(CustomOpenAiTranslationProvider))
+            .ConfigureHttpClient(clients.Add)
+            .ConfigurePrimaryHttpMessageHandler(() =>
+            {
+                handlerCount++;
+                return new LambdaHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n",
+                        Encoding.UTF8, "text/event-stream")
+                }));
+            });
+        using var sp = services.BuildServiceProvider();
+        var dispatcher = sp.GetRequiredService<ITranslationProvider>();
+        Assert.Empty(clients);
+
+        for (var i = 0; i < 2; i++)
+        {
+            await using (var stream = dispatcher.TranslateAsync(MakeRequest(), CancellationToken.None).GetAsyncEnumerator())
+            {
+                Assert.True(await stream.MoveNextAsync());
+                Assert.Equal("hello", stream.Current.TextDelta);
+            }
+            Assert.Equal(i + 1, clients.Count);
+            Assert.Throws<ObjectDisposedException>(() => clients[i].CancelPendingRequests());
+        }
+        Assert.Equal(1, handlerCount);
+    }
+
+    [Fact]
     public void BuildChatCompletionsUrl_HandlesTrailingSlash_MissingScheme()
     {
         Assert.Equal("https://api.openai.com/v1/chat/completions",
@@ -53,33 +96,134 @@ public class CustomOpenAiProviderTests
     }
 
     [Fact]
-    public async Task NotConfigured_ServesMockStream_WithoutHttp()
+    public async Task NotConfigured_FailsInsteadOfReturningSampleTranslation()
     {
-        var provider = CreateProvider(new AppSettings()); // 无 baseUrl/model/key
-        var chunks = new List<TranslationChunk>();
-        await foreach (var c in provider.TranslateAsync(MakeRequest("hello"), CancellationToken.None))
+        var provider = CreateProvider(new AppSettings());
+        var error = await Assert.ThrowsAsync<TranslationException>(async () =>
         {
-            chunks.Add(c);
-        }
-
-        Assert.NotEmpty(chunks);
-        Assert.Contains("自定义", provider.Name, StringComparison.Ordinal);
-        Assert.Contains("hello", chunks[0].TextDelta, StringComparison.Ordinal);
+            await foreach (var _ in provider.TranslateAsync(MakeRequest(), CancellationToken.None)) { }
+        });
+        Assert.Equal(TranslationErrorCode.ConfigurationRequired, error.ErrorCode);
     }
 
     [Fact]
-    public async Task MissingApiKey_ServesMockStream()
+    public async Task MissingApiKey_FailsInsteadOfReturningSampleTranslation()
     {
         var s = ConfiguredSettings();
         s.ResolvedApiKey = null;
         var provider = CreateProvider(s);
-        var chunks = new List<TranslationChunk>();
-        await foreach (var c in provider.TranslateAsync(MakeRequest(), CancellationToken.None))
+        var error = await Assert.ThrowsAsync<TranslationException>(async () =>
         {
-            chunks.Add(c);
-        }
-        Assert.Single(chunks);
-        Assert.True(chunks[0].IsFinal);
+            await foreach (var _ in provider.TranslateAsync(MakeRequest(), CancellationToken.None)) { }
+        });
+        Assert.Equal(TranslationErrorCode.ConfigurationRequired, error.ErrorCode);
+    }
+
+    [Fact]
+    public async Task UnscopedApiKey_IsNeverSent()
+    {
+        var settings = ConfiguredSettings();
+        settings.ResolvedApiKey = "test-legacy";
+        var provider = CreateProvider(settings, new LambdaHandler((_, _) =>
+            throw new InvalidOperationException("The request must be rejected before sending.")));
+
+        var error = await Assert.ThrowsAsync<TranslationException>(async () =>
+        {
+            await foreach (var _ in provider.TranslateAsync(MakeRequest(), CancellationToken.None)) { }
+        });
+        Assert.Equal(TranslationErrorCode.ConfigurationRequired, error.ErrorCode);
+    }
+
+    [Theory]
+    [InlineData("http://192.168.1.4/v1", true)]
+    [InlineData("http://[fd00::4]/v1", true)]
+    [InlineData("http://192.168.1.4.example.test/v1", false)]
+    [InlineData("http://203.0.113.4/v1", false)]
+    public void AnonymousHttp_IsAllowedOnlyForLocalAddresses(string url, bool local)
+    {
+        if (local)
+            Assert.Equal("http", ChatCompletionsEndpoint.ForRequest(url, authenticated: false).Scheme);
+        else
+            Assert.Throws<TranslationException>(() => ChatCompletionsEndpoint.ForRequest(url, authenticated: false));
+    }
+
+    [Fact]
+    public async Task UnconfiguredRouter_IgnoresLegacyDemoCacheAndDoesNotWriteASuccess()
+    {
+        var settings = new AppSettings();
+        var provider = CreateProvider(settings);
+        var cache = new MemoryLruTranslationCache(10);
+        var dictionary = NSubstitute.Substitute.For<ILocalDictionary>();
+        var router = new DefaultTranslationRouter(cache, dictionary, provider, Options.Create(settings),
+            NullLogger<DefaultTranslationRouter>.Instance);
+        var activeKey = TranslationCacheKey.BuildForRequest("Hello", "zh", TranslationMode.Block, settings, provider.Name);
+        var legacyKey = TranslationCacheKey.Build("auto", "zh", TranslationMode.Block, "v3:" + activeKey.Split(':', 2)[1]);
+        cache.Add(legacyKey, new TranslationResult(legacyKey, "Hello", "[演示] Hello", "zh", false, false, true));
+
+        var error = await Assert.ThrowsAsync<TranslationException>(() => router.TranslateBlockAsync("Hello", "zh"));
+
+        Assert.Equal(TranslationErrorCode.ConfigurationRequired, error.ErrorCode);
+        Assert.False(cache.TryGet(activeKey, out _));
+    }
+
+    [Fact]
+    public async Task HttpEndpointWithApiKey_IsRejectedByProbeAndTranslation()
+    {
+        const string endpoint = "http://remote.example.test/v1";
+        var settings = ConfiguredSettings(endpoint);
+        var calls = 0;
+        var provider = CreateProvider(settings, new LambdaHandler((_, _) =>
+        {
+            calls++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"Hello\"}}]}")
+            });
+        }));
+
+        Assert.False((await provider.TestConnectionAsync(endpoint, settings.CustomLlmModel, "test-key")).Success);
+        await Assert.ThrowsAsync<TranslationException>(async () =>
+        {
+            await foreach (var _ in provider.TranslateAsync(MakeRequest(), CancellationToken.None)) { }
+        });
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task AnonymousLocalHttp_DoesNotAttachAStoredKey()
+    {
+        var settings = ConfiguredSettings("http://127.0.0.1:11434/v1");
+        settings.CustomLlmRequireApiKey = false;
+        var calls = 0;
+        var provider = CreateProvider(settings, new LambdaHandler((request, _) =>
+        {
+            calls++;
+            Assert.Equal("http://127.0.0.1:11434/v1/chat/completions", request.RequestUri!.AbsoluteUri);
+            Assert.Null(request.Headers.Authorization);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"Hello\"}}]}")
+            });
+        }));
+
+        Assert.True((await provider.TestConnectionAsync(settings.CustomLlmBaseUrl, settings.CustomLlmModel, "test-key")).Success);
+        await foreach (var _ in provider.TranslateAsync(MakeRequest(), CancellationToken.None)) { }
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task BoundCredential_IsNotSentAfterTheRuntimeEndpointIsChanged()
+    {
+        var settings = ConfiguredSettings();
+        settings.CustomLlmBaseUrl = "https://other.example.test/v1";
+        var provider = CreateProvider(settings, new LambdaHandler((_, _) =>
+            throw new InvalidOperationException("The request must be rejected before sending.")));
+
+        var error = await Assert.ThrowsAsync<TranslationException>(async () =>
+        {
+            await foreach (var _ in provider.TranslateAsync(MakeRequest(), CancellationToken.None)) { }
+        });
+        Assert.Equal(TranslationErrorCode.ConfigurationRequired, error.ErrorCode);
     }
 
     [Fact]
@@ -182,9 +326,12 @@ public class CustomOpenAiProviderTests
         await foreach (var _ in provider.TranslateAsync(MakeRequest(), CancellationToken.None)) { }
         Assert.Equal(1, calls);
 
-        // 模拟设置窗口保存：就地清空模型配置 → 下一次请求走 Mock（无 HTTP）
         settings.CustomLlmModel = "";
-        await foreach (var _ in provider.TranslateAsync(MakeRequest(), CancellationToken.None)) { }
+        var error = await Assert.ThrowsAsync<TranslationException>(async () =>
+        {
+            await foreach (var _ in provider.TranslateAsync(MakeRequest(), CancellationToken.None)) { }
+        });
+        Assert.Equal(TranslationErrorCode.ConfigurationRequired, error.ErrorCode);
         Assert.Equal(1, calls); // 未发出第二次 HTTP
     }
 }
@@ -222,9 +369,7 @@ public class TranslationProviderDispatcherTests
         var settings = new AppSettings(); // 默认 CustomOpenAi
         var dispatcher = CreateDispatcher(settings);
 
-        // 自定义模型未配置 → mock 输出带"自定义模型未配置"标记
-        var asCustom = await CollectAsync(dispatcher);
-        Assert.Contains("自定义模型未配置", asCustom, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<TranslationException>(() => CollectAsync(dispatcher));
 
         // 模拟设置窗口保存：切到 QwenMt → 立即路由到 QwenMt mock（"[译文]"标记）
         settings.TranslationProvider = TranslationProviderKind.QwenMt;
@@ -233,7 +378,6 @@ public class TranslationProviderDispatcherTests
 
         // 切回自定义
         settings.TranslationProvider = TranslationProviderKind.CustomOpenAi;
-        var back = await CollectAsync(dispatcher);
-        Assert.Contains("自定义模型未配置", back, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<TranslationException>(() => CollectAsync(dispatcher));
     }
 }

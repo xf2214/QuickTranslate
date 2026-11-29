@@ -15,6 +15,23 @@ namespace QuickTranslate.Tests.Coordination;
 
 public class CoordinatorErrorTests
 {
+    [Fact]
+    public void WordModelUnavailable_ShowsRecoveryInstructions()
+    {
+        var coord = CoordinatorTestHelpers.CreateCoordinator(
+            out _, out var broker, out _, out var monitors, out var capture, out var ocr, out _,
+            out _, out var router, out var popup);
+        capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(new PhysicalRect(0, 0, 720, 320), monitors.Primary.Id));
+        ocr.RecognizeTcs.SetException(OcrException.ModelLoadFailed());
+
+        broker.RaiseHotkeyFired(HotkeyEventType.Word);
+
+        var error = Assert.Single(popup.ShowErrorCalls);
+        Assert.Contains("检查模型文件", error.Msg);
+        Assert.Equal(0, router.TranslateWordCount);
+        coord.CancelAll(returnIdle: true);
+    }
+
     private static void SetCurrentSlot(WordInteractionCoordinator coord, WordInteractionCoordinator.OperationSlot? slot)
     {
         var currentField = typeof(WordInteractionCoordinator).GetField("_current",

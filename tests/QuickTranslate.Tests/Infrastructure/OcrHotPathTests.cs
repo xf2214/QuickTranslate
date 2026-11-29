@@ -86,6 +86,43 @@ public class OcrHotPathTests
     }
 
     [Fact]
+    public void Decode_WideRows_PrefersFirstEqualLabelAndIncludesLastClass()
+    {
+        const int classes = 18710;
+        var dictionary = new string[classes];
+        dictionary[17] = "first";
+        dictionary[18000] = "later";
+        dictionary[^1] = "!";
+        var probabilities = new float[2 * classes];
+        probabilities[17] = .5f;
+        probabilities[18000] = .5f;
+        probabilities[^1] = 1f;
+
+        var result = CtcGreedyDecoder.Decode(probabilities, 2, classes, dictionary);
+
+        Assert.Equal("first!", result.Text);
+        Assert.Equal(.75f, result.Confidence);
+    }
+
+    [Fact]
+    public void Decode_WideRows_IgnoresNanWhenSelectingLabel()
+    {
+        const int classes = 67;
+        var dictionary = new string[classes];
+        dictionary[35] = "a";
+        var probabilities = new float[2 * classes];
+        probabilities[0] = 1f;
+        probabilities[classes] = float.NaN;
+        probabilities[classes + 35] = .8f;
+        probabilities[classes + 36] = float.NaN;
+
+        var result = CtcGreedyDecoder.Decode(probabilities, 2, classes, dictionary);
+
+        Assert.Equal("a", result.Text);
+        Assert.Equal(.8f, result.Confidence);
+    }
+
+    [Fact]
     public void Decode_AllBlanks_ProducesEmptyTextAndZeroConfidence()
     {
         var result = CtcGreedyDecoder.Decode([.9f, .05f, .05f], 1, 3, ["", "a", " "]);

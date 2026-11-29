@@ -7,32 +7,34 @@ namespace QuickTranslate.App.Services;
 /// </summary>
 public static class PopupSizeEstimator
 {
-    // Word 弹窗基准（DIP，96dpi，与 XAML 紧凑化后的 Padding=12 保持一致）
-    private const int WordMinW = 280;
+    // Word 弹窗基准（DIP，96dpi）
+    private const int WordMinW = 300;
     private const int WordMaxW = 480;
     private const double WordBodyFont = 14;
-    private const double WordHeaderFont = 18;
-    private const double WordHorizPadding = 24 + 6; // Border padding 12*2 + 冗余
+    private const double WordHeaderFont = 22;
+    private const double WordHorizPadding = 40;     // 卡片边距、边框及滚动条余量
     private const double WordVertChrome = 106;      // header（单行）+ margins + buttons + padding
-    private const double WordLineHeight = 22;       // 与 XAML LineHeight 同步
-    private const double WordHeaderLineHeight = 24; // 18px 标题换行时的行高
+    private const double WordLineHeight = 28;       // 正文行高与释义行上下边距
+    private const double WordHeaderLineHeight = 26;
     private const int WordHeaderMaxLines = 3;       // 与 XAML WordHeader MaxHeight 一致
     private const double WordMetaAllowance = 22;    // 详细模式元信息行(MetaRow)高度含底边距
 
-    // Block 弹窗基准（紧凑化后 Padding=11）
+    // 块弹窗按卡片边距、标题、原文区和页脚分别预留空间。
     private const int BlockMinW = 340;
     private const int BlockMaxW = 640;
-    private const double BlockBodyFont = 14;
-    private const double BlockVertChrome = 152;
-    private const double BlockLineHeight = 22;      // 与 XAML LineHeight 同步
-    private const double BlockSrcFont = 11.5;       // 源文小号灰字字号，与高度估算一致
-    private const double BlockSrcLineHeight = 18;   // SourceText LineHeight，与 XAML 同步
-    private const double BlockQuotePadV = 16;       // SourceQuote Padding 上下 8*2
-    private const double BlockQuoteMaxCollapsed = 54;  // 折叠时引用块 MaxHeight（3 行）
-    private const double BlockQuoteMaxExpanded = 120;  // 展开时引用块 MaxHeight
-    private const double BlockQuoteExpandedSlack = 6;  // 展开态实测余量：chevron 行高与布局取整（防 1px 级裁切）
-    private const int BlockInnerPadTotal = 34;      // 内边距总和（width - 34 为可用内宽）
-    private const int BlockSelMargin = 12;          // 选宽余量，对齐词弹窗的 +12 策略
+    private const double BlockBodyFont = 15;
+    private const double BlockBaseChrome = 80;
+    private const double BlockTitleHeight = 30;
+    private const double BlockLineHeight = 24;
+    private const double BlockSourceFont = 12;
+    private const double BlockSourceLineHeight = 18;
+    private const double BlockSourceHeaderHeight = 41;
+    private const double BlockSourceContentPadding = 8;
+    private const double BlockSourcePreviewHeight = 36;
+    private const double BlockSourceExpandedHeight = 120;
+    private const int BlockInnerPadTotal = 42;
+    private const int BlockSourceHorizontalPadding = 22;
+    private const int BlockSelMargin = 12;
 
     /// <summary>估算字符串显示宽度（DIP）：CJK≈字号，ASCII/半角≈0.58*字号。忽略换行符。</summary>
     public static double EstimateTextWidth(string? text, double fontPx)
@@ -79,8 +81,7 @@ public static class PopupSizeEstimator
     }
 
     /// <summary>词弹窗尺寸：宽度取 min(单词宽度, 上限)，译文过长换行；高度随行数增长并钳制工作区。
-    /// metaVisible：详细模式的元信息行（● 词典/缓存/在线）会占一行高度，必须计入，
-    /// 否则全 Auto 行网格无星号吸收器，底部按钮会被推出窗口外。</summary>
+    /// metaVisible 为详细模式预留高度。窗口展示时使用实际测量高度。</summary>
     public static (int Width, int Height) EstimateWordPopupSize(
         string? header, string? body, double workAreaWidth, double workAreaHeight,
         bool metaVisible = false)
@@ -122,11 +123,7 @@ public static class PopupSizeEstimator
         return (width, height);
     }
 
-    /// <summary>
-    /// 块弹窗尺寸：宽度 340~640（工作区 60%），高度按行数估算并钳制工作区 60%。
-    /// sourceExpanded：简洁/详细模式下"原文"引用块处于展开态时，其区域高度必须计入，
-    /// 否则窗口偏矮、底部按钮区被推出窗口外（实测 gap=-35px 的裁切根因）。
-    /// </summary>
+    /// <summary>按正文、原文和显示样式估算块弹窗尺寸，受当前显示器工作区限制。</summary>
     public static (int Width, int Height) EstimateBlockPopupSize(
         string? sourceText, string? translationText, double workAreaWidth, double workAreaHeight,
         bool detailed = true, bool sourceExpanded = false)
@@ -137,7 +134,7 @@ public static class PopupSizeEstimator
         // 内容自适应宽度：短译文不再拉满宽，参照词弹窗的自适应策略，按自然宽选档
         // 自然宽取译文与源文中最宽一行的最大值，避免短内容被拉出大片空白
         var bodyNaturalW = EstimateMaxLineWidth(translationText, BlockBodyFont);
-        var srcNaturalW = string.IsNullOrWhiteSpace(sourceText) ? 0 : EstimateMaxLineWidth(sourceText, BlockSrcFont);
+        var srcNaturalW = string.IsNullOrWhiteSpace(sourceText) ? 0 : EstimateMaxLineWidth(sourceText, BlockSourceFont);
         var natural = Math.Max(bodyNaturalW, srcNaturalW);
 
         int width;
@@ -156,37 +153,24 @@ public static class PopupSizeEstimator
         }
 
         var innerW = width - BlockInnerPadTotal;
-        // 源文区域高度：引用块 MaxHeight 是确定性的（折叠 54 / 展开 120，XAML 同步），
-        // 按区域高度计而非行数——展开态必须计入，否则底部按钮被推出窗口
-        // WHY：简洁模式源文默认整体折叠（Collapsed），仅展开时计入；详细模式常显但折叠限 3 行
-        int srcLines = string.IsNullOrWhiteSpace(sourceText)
-            ? 0
-            : Math.Min(CountDisplayLines(sourceText, BlockSrcFont, innerW), 10);
-        double srcRegionH;
-        if (srcLines == 0)
+        var sourceHeight = 0.0;
+        if (!string.IsNullOrWhiteSpace(sourceText))
         {
-            srcRegionH = 0;
+            sourceHeight = BlockSourceHeaderHeight;
+            if (detailed || sourceExpanded)
+            {
+                double sourceWidth = innerW - BlockSourceHorizontalPadding;
+                double textHeight = CountDisplayLines(sourceText, BlockSourceFont, sourceWidth) * BlockSourceLineHeight;
+                double cap = sourceExpanded ? BlockSourceExpandedHeight : BlockSourcePreviewHeight;
+                sourceHeight += Math.Min(textHeight, cap) + BlockSourceContentPadding;
+            }
         }
-        else if (!detailed)
-        {
-            srcRegionH = sourceExpanded
-                ? Math.Min(srcLines * BlockSrcLineHeight, BlockQuoteMaxExpanded) + BlockQuotePadV + BlockQuoteExpandedSlack
-                : 0;
-        }
-        else
-        {
-            var cap = sourceExpanded ? BlockQuoteMaxExpanded : BlockQuoteMaxCollapsed;
-            srcRegionH = Math.Min(srcLines * BlockSrcLineHeight, cap) + BlockQuotePadV
-                + (sourceExpanded ? BlockQuoteExpandedSlack : 0);
-        }
-        var bodyLines = CountDisplayLines(translationText, BlockBodyFont, innerW);
 
-        // 简洁模式无元信息行，纵向 chrome 略短
-        var vertChrome = detailed ? BlockVertChrome : BlockVertChrome - 32;
-        var height = (int)Math.Ceiling(vertChrome + srcRegionH + bodyLines * BlockLineHeight);
-        var maxH = (int)Math.Max(240, workAreaHeight * 0.6);
-        var minH = detailed ? 200 : 160;
-        height = Math.Clamp(height, minH, maxH);
+        var titleHeight = detailed ? BlockTitleHeight : 0;
+        var bodyLines = CountDisplayLines(translationText, BlockBodyFont, innerW);
+        var height = (int)Math.Ceiling(BlockBaseChrome + titleHeight + sourceHeight + bodyLines * BlockLineHeight);
+        var maxHeight = (int)Math.Clamp(workAreaHeight * 0.60, 110, 600);
+        height = Math.Clamp(height, 110, maxHeight);
         return (width, height);
     }
 }

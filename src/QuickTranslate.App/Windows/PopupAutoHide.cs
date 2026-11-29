@@ -1,16 +1,17 @@
 using System.Windows;
+using System.Windows.Interop;
+using QuickTranslate.Core.Geometry;
+using QuickTranslate.Platform.UnmanagedMethods;
+using QuickTranslate.Platform.Win32;
 
 namespace QuickTranslate.App.Windows;
 
 /// <summary>
-/// 翻译 Popup 自动隐藏粘合层：保持 Attach(Window, TimeSpan) 签名不变，内部委托给
-/// PopupAutoHideController 状态机；悬停时暂停、移开后重武装、点击后常驻。
-/// WHY：原逻辑用 DispatcherTimer 直接驱动，无法单元测试悬停状态机；抽离控制器后
-/// Attach 仅做事件订阅，计时器走 IPopupAutoHideTimer 抽象（生产为 DispatcherTimer）。
+/// Connects popup visibility, interaction, and desktop clicks to dismissal.
 /// </summary>
 internal static class PopupAutoHide
 {
-    public static void Attach(Window window, TimeSpan delay)
+    public static PopupAutoHideController Attach(Window window, TimeSpan delay)
     {
         // 生产计时器：Tick 负责到期隐藏（淡出优先），与状态机解耦
         DispatcherPopupAutoHideTimer? adapter = null;
@@ -20,15 +21,7 @@ internal static class PopupAutoHide
             adapter!.Stop();
             if (window.IsVisible)
             {
-                // 优先走淡出退场（苹果风格动效），未实现的窗口回退为立即隐藏
-                if (window is IFadeOutHideable fadeOut)
-                {
-                    fadeOut.HideWithFade();
-                }
-                else
-                {
-                    window.Hide();
-                }
+                Dismiss(window);
             }
         });
 
@@ -39,7 +32,7 @@ internal static class PopupAutoHide
             // 每次显示重新计时；隐藏时停止并重置交互标记
             if (window.IsVisible)
             {
-                controller.OnShown();
+                controller.OnShown(window.IsMouseOver);
             }
             else
             {
@@ -54,5 +47,42 @@ internal static class PopupAutoHide
 
         // 用户与 Popup 交互（点击复制/关闭/朗读等）→ 视为主动使用，取消自动隐藏转为常驻
         window.PreviewMouseDown += (_, _) => controller.OnUserInteraction();
+        return controller;
+    }
+
+    public static void DismissOnOutsideClick(Window window, IPointerPressSource? pointer, Func<bool> isEnabled)
+    {
+        if (pointer == null)
+            return;
+
+        void OnPressed(PhysicalPoint point)
+        {
+            if (!window.IsVisible || !isEnabled())
+                return;
+
+            var handle = new WindowInteropHelper(window).Handle;
+            if (handle != IntPtr.Zero && User32.GetWindowRect(handle, out var bounds) &&
+                !new PhysicalRect(bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top).Contains(point))
+            {
+                Dismiss(window);
+            }
+        }
+
+        window.IsVisibleChanged += (_, _) =>
+        {
+            if (window.IsVisible)
+                pointer.PointerPressed += OnPressed;
+            else
+                pointer.PointerPressed -= OnPressed;
+        };
+        window.Closed += (_, _) => pointer.PointerPressed -= OnPressed;
+    }
+
+    private static void Dismiss(Window window)
+    {
+        if (window is IFadeOutHideable fadeOut)
+            fadeOut.HideWithFade();
+        else
+            window.Hide();
     }
 }

@@ -5,114 +5,153 @@
         AllowsTransparency="True"
         Background="Transparent"
         Topmost="True"
+        ShowActivated="False"
         ShowInTaskbar="False"
         ResizeMode="NoResize"
         SizeToContent="Manual"
         WindowStartupLocation="Manual"
         Title="QuickTranslate Popup"
-        Width="280"
+        Width="300"
         MinHeight="110"
         Left="0"
         Top="0">
-    <!-- 自包含按钮样式：测试会脱离 App 资源直接实例化本窗口 -->
     <Window.Resources>
         <ResourceDictionary Source="/QuickTranslate.App;component/Themes/Generic.xaml"/>
     </Window.Resources>
     <Border x:Name="RootBorder"
-            Background="#F8FFFFFF"
-            BorderBrush="#1A000000"
+            Background="White"
+            BorderBrush="{StaticResource PopupBorder}"
             BorderThickness="1"
             CornerRadius="12"
-            Padding="12"
+            Margin="2,1,2,4"
+            Padding="14,11"
             SnapsToDevicePixels="True"
             UseLayoutRounding="True"
-            TextElement.FontFamily="Segoe UI Variable Display, Segoe UI, Microsoft YaHei UI">
+            TextElement.FontFamily="Segoe UI, Microsoft YaHei UI">
         <Border.Effect>
-            <DropShadowEffect BlurRadius="18"
-                              ShadowDepth="3"
-                              Opacity="0.18"
-                              Color="Black"/>
+            <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.16" Color="#14233B"/>
         </Border.Effect>
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <!-- 详细模式元信息行：彩色圆点 + 标签（词典/缓存/在线），简洁模式隐藏 -->
-            <StackPanel x:Name="MetaRow"
-                        Grid.Row="0"
-                        Orientation="Horizontal"
-                        Margin="2,2,2,6"
-                        Visibility="Collapsed">
-                <Ellipse x:Name="MetaDot"
-                         Width="7"
-                         Height="7"
-                         VerticalAlignment="Center"/>
-                <TextBlock x:Name="MetaText"
-                           FontSize="11.5"
-                           FontWeight="Medium"
-                           Foreground="#6D6D72"
-                           Margin="6,0,0,0"
-                           VerticalAlignment="Center"
-                           Text=""/>
-            </StackPanel>
+            <TextBlock x:Name="WordHeader"
+                       FontWeight="SemiBold"
+                       FontSize="22"
+                       Foreground="{StaticResource PopupText}"
+                       TextWrapping="Wrap"
+                       TextTrimming="CharacterEllipsis"
+                       Margin="0,0,0,6"
+                       MaxHeight="76"/>
 
-            <DockPanel Grid.Row="1">
-                <TextBlock x:Name="WordHeader"
-                           FontWeight="Bold"
-                           FontSize="18"
-                           Foreground="#1C1C1E"
-                           TextWrapping="Wrap"
-                           TextTrimming="CharacterEllipsis"
-                           MaxHeight="76"
-                           Text=""/>
-            </DockPanel>
-
-            <ScrollViewer Grid.Row="2"
+            <ScrollViewer Grid.Row="1"
                           VerticalScrollBarVisibility="Auto"
                           MaxHeight="300"
                           HorizontalScrollBarVisibility="Disabled">
-                <TextBlock x:Name="TranslationText"
-                           FontSize="14"
-                           Foreground="#1C1C1E"
-                           LineHeight="22"
-                           TextWrapping="Wrap"
-                           Margin="0 8 0 10"
-                           Text=""/>
+                <Grid>
+                    <TextBlock x:Name="TranslationText"
+                               FontSize="14"
+                               Foreground="{StaticResource PopupText}"
+                               LineHeight="22"
+                               TextWrapping="Wrap"
+                               Margin="0,3,0,4"/>
+                    <ItemsControl x:Name="DefinitionRows"
+                                  Grid.IsSharedSizeScope="True"
+                                  Visibility="Collapsed">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="0,3">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" SharedSizeGroup="DefinitionLabel"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Border x:Name="TagBadge"
+                                            Background="{StaticResource PopupAccentSurface}"
+                                            CornerRadius="5"
+                                            Margin="0,1,8,0"
+                                            Padding="6,1"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Top">
+                                        <TextBlock x:Name="TagText"
+                                                   Text="{Binding PosTag}"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource PopupAccent}"/>
+                                    </Border>
+                                    <TextBlock x:Name="DefinitionText"
+                                               Grid.Column="1"
+                                               Text="{Binding Body}"
+                                               TextWrapping="Wrap"
+                                               FontSize="14"
+                                               LineHeight="21"
+                                               Foreground="{StaticResource PopupText}"/>
+                                </Grid>
+                                <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding PosTag}" Value="{x:Null}">
+                                        <Setter TargetName="TagText" Property="Text" Value="{Binding DomainTag}"/>
+                                    </DataTrigger>
+                                    <MultiDataTrigger>
+                                        <MultiDataTrigger.Conditions>
+                                            <Condition Binding="{Binding PosTag}" Value="{x:Null}"/>
+                                            <Condition Binding="{Binding DomainTag}" Value="{x:Null}"/>
+                                        </MultiDataTrigger.Conditions>
+                                        <Setter TargetName="TagBadge" Property="Visibility" Value="Collapsed"/>
+                                    </MultiDataTrigger>
+                                    <DataTrigger Binding="{Binding IsTruncationMarker}" Value="True">
+                                        <Setter TargetName="DefinitionText" Property="Foreground" Value="{StaticResource PopupSecondaryText}"/>
+                                    </DataTrigger>
+                                </DataTemplate.Triggers>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </Grid>
             </ScrollViewer>
 
-            <StackPanel Grid.Row="3"
-                        Orientation="Horizontal"
-                        HorizontalAlignment="Right">
-                <Button x:Name="SpeakButton"
-                        Style="{StaticResource PopupActionButton}"
-                        Padding="12 5"
-                        Margin="8 0 0 0"
-                        Visibility="Collapsed">
-                    <StackPanel Orientation="Horizontal">
-                        <!-- Segoe Fluent Icons 音量图标（单色线性，与全局极简风格一致，替代 emoji） -->
-                        <TextBlock Text="&#xE767;"
-                                   FontFamily="Segoe Fluent Icons"
-                                   FontSize="12"
-                                   VerticalAlignment="Center"
-                                   Margin="0 1 5 0"/>
-                        <TextBlock Text="朗读" VerticalAlignment="Center"/>
+            <Border Grid.Row="2"
+                    BorderBrush="{StaticResource PopupBorder}"
+                    BorderThickness="0,1,0,0"
+                    Margin="0,7,0,0"
+                    Padding="0,8,0,0">
+                <DockPanel LastChildFill="False">
+                    <StackPanel x:Name="MetaRow"
+                                DockPanel.Dock="Left"
+                                Orientation="Horizontal"
+                                VerticalAlignment="Center"
+                                Visibility="Collapsed">
+                        <Ellipse x:Name="MetaDot" Width="6" Height="6" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="MetaText"
+                                   FontSize="11.5"
+                                   FontWeight="Medium"
+                                   Foreground="{StaticResource PopupSecondaryText}"
+                                   Margin="5,0,0,0"
+                                   VerticalAlignment="Center"/>
                     </StackPanel>
-                </Button>
-                <Button x:Name="CopyButton"
-                        Content="复制"
-                        Style="{StaticResource PopupActionButton}"
-                        Padding="12 5"
-                        Margin="8 0 0 0"/>
-                <Button x:Name="DismissButton"
-                        Content="关闭"
-                        Style="{StaticResource PopupDismissButton}"
-                        Padding="12 5"
-                        Margin="8 0 0 0"/>
-            </StackPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <Button x:Name="SpeakButton"
+                                Content="朗读"
+                                AutomationProperties.Name="朗读"
+                                ToolTip="朗读"
+                                Style="{StaticResource PopupActionButton}"
+                                Margin="6,0,0,0"
+                                Visibility="Collapsed"/>
+                        <Button x:Name="CopyButton"
+                                Content="复制"
+                                AutomationProperties.Name="复制译文"
+                                ToolTip="复制译文"
+                                Style="{StaticResource PopupCopyButton}"
+                                Margin="6,0,0,0"/>
+                        <Button x:Name="DismissButton"
+                                Content="关闭"
+                                AutomationProperties.Name="关闭"
+                                ToolTip="关闭"
+                                Style="{StaticResource PopupDismissButton}"
+                                Margin="6,0,0,0"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
         </Grid>
     </Border>
 </Window>

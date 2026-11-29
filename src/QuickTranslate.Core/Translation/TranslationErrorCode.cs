@@ -8,5 +8,6 @@ public enum TranslationErrorCode
     NetworkUnavailable = 3,
     InvalidResponse = 4,
     Throttled = 5,
-    BadRequest = 6
+    BadRequest = 6,
+    ConfigurationRequired = 7
 }

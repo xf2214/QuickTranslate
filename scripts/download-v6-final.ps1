@@ -1,171 +1,140 @@
 param(
     [string]$TargetDir = (Join-Path $PSScriptRoot '..\assets\models')
 )
-Add-Type -AssemblyName System.Net.Http
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot 'PaddleModelDictionary.ps1')
 
-function Sz([long]$b) {
-    if ($b -ge 1GB) { return '{0:N2}GB' -f ($b / 1GB) }
-    if ($b -ge 1MB) { return '{0:N2}MB' -f ($b / 1MB) }
-    if ($b -ge 1KB) { return '{0:N1}KB' -f ($b / 1KB) }
-    return "${b}B"
+function Test-ModelFile([string]$Path, [string]$Hash) {
+    return (Test-Path -LiteralPath $Path -PathType Leaf) -and
+        ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq $Hash)
 }
 
-function DLWithRetry([string]$url, [string]$outFile, [int]$maxTries = 5) {
-    $name = Split-Path $outFile -Leaf
-    for ($try = 1; $try -le $maxTries; $try++) {
-        Write-Host ("[TRY {0}/{1}] DL {2}" -f $try, $maxTries, $name) -ForegroundColor Yellow
-        Write-Host ("    URL: {0}" -f $url) -ForegroundColor Gray
-        $client = $null
+function Receive-ModelFile([uri]$Url, [string]$Path) {
+    if ($Url.Scheme -ne 'https') { throw "Invalid model URL: $Url" }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
         try {
-            $client = New-Object System.Net.Http.HttpClient
-            $client.Timeout = [timespan]::FromMinutes(25)
-            $client.DefaultRequestHeaders.UserAgent.ParseAdd('QuickTranslate-ModelDL/1.1')
-            $existLen = 0
-            if (Test-Path $outFile) { $existLen = (Get-Item $outFile).Length }
-
-            $reqMsg = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $url)
-            if ($existLen -gt 0) {
-                Write-Host ("    resume from {0}" -f (Sz $existLen)) -ForegroundColor Gray
-                $reqMsg.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue($existLen, $null)
-            }
-
-            $resp = $client.SendAsync($reqMsg, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
-            Write-Host ("    HTTP {0}" -f [int]$resp.StatusCode) -ForegroundColor Gray
-            if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable) {
-                Write-Host "    (already complete)" -ForegroundColor Gray
-                return $true
-            }
-            $resp.EnsureSuccessStatusCode()
-            $netLen = $resp.Content.Headers.ContentLength
-
-            if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent -and $existLen -gt 0) {
-                $fs = [System.IO.File]::Open($outFile, [System.IO.FileMode]::Append)
-            } else {
-                if (Test-Path $outFile) { Remove-Item $outFile -Force }
-                $fs = [System.IO.File]::Create($outFile)
-                $existLen = 0
-            }
-            try {
-                $st = $resp.Content.ReadAsStreamAsync().Result
-                $buf = New-Object byte[] 524288
-                $read = 0
-                $chunkBytes = 0
-                $sw = [Diagnostics.Stopwatch]::StartNew()
-                while (($read = $st.Read($buf, 0, $buf.Length)) -gt 0) {
-                    $fs.Write($buf, 0, $read)
-                    $chunkBytes += $read
-                    if ($sw.ElapsedMilliseconds -gt 4000) {
-                        $sofar = $existLen + $chunkBytes
-                        $spd = [long]($chunkBytes / $sw.Elapsed.TotalSeconds)
-                        $remain = $existLen + $netLen
-                        if ($netLen) {
-                            $pct = [int](100 * $chunkBytes / $netLen)
-                            Write-Host ("    {0}/{1} [{2}%] @ {3}/s" -f (Sz $sofar), (Sz $remain), $pct, (Sz $spd)) -ForegroundColor Gray
-                        } else {
-                            Write-Host ("    {0} @ {1}/s" -f (Sz $sofar), (Sz $spd)) -ForegroundColor Gray
-                        }
-                        $sw.Restart()
-                        $chunkBytes = 0
-                    }
-                }
-                $fs.Flush()
-            } finally { $fs.Dispose() }
-            $fin = (Get-Item $outFile).Length
-            Write-Host ("    OK -> {0}" -f (Sz $fin)) -ForegroundColor Green
-            return $true
+            Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing -TimeoutSec 300
+            return
         } catch {
-            $msg = $_.Exception.Message
-            if ($_.Exception.InnerException) { $msg = "{0} | inner: {1}" -f $msg, $_.Exception.InnerException.Message }
-            Write-Host ("    FAIL: {0}" -f $msg) -ForegroundColor Red
-            if ($try -lt $maxTries) {
-                Write-Host "    sleep 5s before retry..." -ForegroundColor DarkYellow
-                Start-Sleep -Seconds 5
-            }
-        } finally { if ($client) { $client.Dispose() } }
-    }
-    return $false
-}
-
-function VerifyZip([string]$path) {
-    try { $z = [IO.Compression.ZipFile]::OpenRead($path); $z.Dispose(); return $true } catch { return $false }
-}
-
-function ExtractAndPlace([string]$zipPath, [string]$kind, [string]$TargetDir, [string]$tmpDir) {
-    if (-not (VerifyZip $zipPath)) { throw "zip broken: $kind" }
-    $sub = Join-Path $tmpDir ("{0}-extract" -f $kind)
-    if (Test-Path $sub) { Remove-Item $sub -Recurse -Force }
-    [IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $sub)
-    Write-Host ("Extract {0} -> listing:" -f $kind) -ForegroundColor Cyan
-    Get-ChildItem $sub -Recurse -File | ForEach-Object {
-        $rel = $_.FullName.Substring($sub.Length)
-        Write-Host ("   {0,12}  {1}" -f (Sz $_.Length), $rel) -ForegroundColor Gray
-    }
-    # biggest onnx -> det/rec.onnx
-    $onnx = Get-ChildItem $sub -Recurse -Filter '*.onnx' | Sort-Object Length -Descending | Select-Object -First 1
-    if (-not $onnx) { throw ("no onnx found in {0} zip" -f $kind) }
-    $dest = Join-Path $TargetDir ("{0}.onnx" -f $kind)
-    if (Test-Path $dest) { Remove-Item $dest -Force }
-    Copy-Item $onnx.FullName $dest -Force
-    Write-Host ("==> placed {0}.onnx ({1})" -f $kind, (Sz (Get-Item $dest).Length)) -ForegroundColor Green
-
-    # dictionary: 从 rec zip 的 inference.yml (PostProcess.character_dict) 生成。
-    # 注意：字典必须与 rec.onnx 配套（v6 medium = 18708 字符 + blank + 空格 = 18710 类），
-    # 不能使用 ppocr_keys_v1.txt（6623 行），否则 CTC 解码全乱码。
-    if ($kind -eq 'rec') {
-        $yml = Get-ChildItem $sub -Recurse -Include '*.yml', '*.yaml' | Select-Object -First 1
-        if (-not $yml) { throw "rec zip has no inference.yml; cannot generate dictionary" }
-        $kp = Join-Path $TargetDir 'ppocr_keys.txt'
-        $lineCount = Write-PaddleCharacterDictionary -Lines ([IO.File]::ReadAllLines($yml.FullName, [Text.Encoding]::UTF8)) -Path $kp
-        Write-Host ("==> generated ppocr_keys.txt ({0}, {1} lines, from {2})" -f (Sz (Get-Item $kp).Length), $lineCount, $yml.Name) -ForegroundColor Green
-    }
-
-    # optional cls.onnx: any other onnx smaller than 25MB that looks like classifier
-    $cls = Get-ChildItem $sub -Recurse -Filter '*.onnx' |
-        Where-Object { $_.FullName -ne $onnx.FullName -and $_.Length -lt 25MB } |
-        Sort-Object Length | Select-Object -First 1
-    if ($cls) {
-        $cp = Join-Path $TargetDir 'cls.onnx'
-        if (-not (Test-Path $cp)) {
-            Copy-Item $cls.FullName $cp -Force
-            Write-Host ("==> placed cls.onnx ({0}, src={1})" -f (Sz (Get-Item $cp).Length), $cls.Name) -ForegroundColor Green
+            if ($attempt -eq 3) { throw }
+            Start-Sleep -Seconds 2
         }
     }
 }
 
-# ======== MAIN ========
-New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
-$tmpDir = Join-Path $TargetDir '_dl_v2'
-New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-Remove-Item (Join-Path $TargetDir '_dl_tmp') -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $TargetDir '_dl_tmp2') -Recurse -Force -ErrorAction SilentlyContinue
-
-$proxy = ''  # direct access; set 'https://ghproxy.net/' to use proxy
-$items = @(
-    @{ Name = 'det'; Url = $proxy + 'https://github.com/HoVDuc/ppocrv5-onnx/releases/download/v1.1.0/PP-OCRv6_medium_det_onnx.zip' },
-    @{ Name = 'rec'; Url = $proxy + 'https://github.com/HoVDuc/ppocrv5-onnx/releases/download/v1.1.0/PP-OCRv6_medium_rec_onnx.zip' }
-)
-
-foreach ($it in $items) {
-    $zipOut = Join-Path $tmpDir ("{0}.zip" -f $it.Name)
-    $ok = DLWithRetry $it.Url $zipOut 5
-    if (-not $ok) { throw ("FATAL download failed: {0}" -f $it.Name) }
-    if (-not (VerifyZip $zipOut)) {
-        Write-Host ("zip verify failed; delete and retry {0}" -f $it.Name) -ForegroundColor Red
-        Remove-Item $zipOut -Force
-        $ok = DLWithRetry $it.Url $zipOut 3
-        if (-not $ok -or -not (VerifyZip $zipOut)) { throw ("FATAL zip still broken: {0}" -f $it.Name) }
+function Write-ModelDictionary([string]$ArchivePath, [string]$OutputPath) {
+    $archive = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        $entry = $archive.Entries | Where-Object { $_.Name -in @('inference.yml', 'inference.yaml') } | Select-Object -First 1
+        if (-not $entry) { throw 'Dictionary archive does not contain inference.yml' }
+        $reader = [IO.StreamReader]::new($entry.Open(), [Text.Encoding]::UTF8)
+        try {
+            Write-PaddleCharacterDictionary -Lines ($reader.ReadToEnd() -split '\r?\n') -Path $OutputPath | Out-Null
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $archive.Dispose()
     }
-    ExtractAndPlace $zipOut $it.Name $TargetDir $tmpDir
 }
 
-Write-Host "`n======== Final assets/models ========" -ForegroundColor Cyan
-Get-ChildItem $TargetDir -File | Where-Object { $_.Name -notlike '_dl*' } | ForEach-Object {
-    Write-Host ("   {0,-18} {1}" -f $_.Name, (Sz $_.Length))
+$manifestPath = Join-Path $PSScriptRoot '..\assets\models\version.json'
+$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($manifest.schemaVersion -ne 1) { throw 'Unsupported OCR model manifest' }
+$assets = @(
+    @{ Spec = $manifest.det; File = 'det.onnx' }
+    @{ Spec = $manifest.rec; File = 'rec.onnx' }
+    @{ Spec = $manifest.keys; File = 'ppocr_keys.txt' }
+)
+foreach ($asset in $assets) {
+    if ("$($asset.Spec.name).$($asset.Spec.format)" -ne $asset.File -or $asset.Spec.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
+        throw "Invalid manifest entry for $($asset.File)"
+    }
 }
-Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
-Write-Host "=====================================" -ForegroundColor Cyan
-Write-Host "ALL DONE" -ForegroundColor Green
-exit 0
+
+$fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
+if ($fullPath -eq [IO.Path]::GetPathRoot($fullPath)) { throw 'Model destination must be a subdirectory' }
+$targetPath = $fullPath.TrimEnd([char[]]@('\', '/'))
+if ((Test-Path -LiteralPath $targetPath) -and -not (Test-Path -LiteralPath $targetPath -PathType Container)) {
+    throw 'Model destination must be a directory'
+}
+$manifestTarget = Join-Path $targetPath 'version.json'
+$needDownload = $assets | Where-Object { -not (Test-ModelFile (Join-Path $targetPath $_.File) $_.Spec.sha256) }
+if (-not $needDownload) {
+    if ([IO.Path]::GetFullPath($manifestPath) -ne $manifestTarget) {
+        Copy-Item -LiteralPath $manifestPath -Destination $manifestTarget -Force
+    }
+    Write-Host "OCR models verified at $targetPath"
+    return
+}
+
+$knownFiles = @('det.onnx', 'rec.onnx', 'ppocr_keys.txt', 'cls.onnx', 'version.json')
+if (Test-Path -LiteralPath $targetPath -PathType Container) {
+    $existing = Get-Item -LiteralPath $targetPath -Force
+    $unexpected = Get-ChildItem -LiteralPath $targetPath -Force |
+        Where-Object { $_.PSIsContainer -or $_.Name -notin $knownFiles } |
+        Select-Object -First 1
+    if (($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $unexpected) {
+        throw 'Use a dedicated model directory without unrelated files to replace model assets.'
+    }
+}
+
+$id = [Guid]::NewGuid().ToString('N')
+$stagingPath = "$targetPath.download-$id"
+$backupPath = "$targetPath.previous-$id"
+[IO.Directory]::CreateDirectory($stagingPath) | Out-Null
+try {
+    foreach ($asset in $assets) {
+        $installed = Join-Path $targetPath $asset.File
+        $staged = Join-Path $stagingPath $asset.File
+        if (Test-ModelFile $installed $asset.Spec.sha256) {
+            Copy-Item -LiteralPath $installed -Destination $staged
+        } else {
+            Write-Host "Downloading $($asset.File)"
+            $url = [uri]$asset.Spec.url
+            if ($asset.File -eq 'ppocr_keys.txt' -and $url.AbsolutePath.EndsWith('.zip', [StringComparison]::OrdinalIgnoreCase)) {
+                $archive = Join-Path $stagingPath 'dictionary.zip'
+                Receive-ModelFile $url $archive
+                Write-ModelDictionary $archive $staged
+                Remove-Item -LiteralPath $archive
+            } else {
+                Receive-ModelFile $url $staged
+            }
+        }
+
+        if (-not (Test-ModelFile $staged $asset.Spec.sha256)) { throw "SHA-256 mismatch for $($asset.File)" }
+    }
+
+    $classifier = Join-Path $targetPath 'cls.onnx'
+    if ((Test-Path -LiteralPath $classifier -PathType Leaf) -and
+        (-not $manifest.cls.sha256 -or (Test-ModelFile $classifier $manifest.cls.sha256))) {
+        Copy-Item -LiteralPath $classifier -Destination $stagingPath
+    }
+
+    Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $stagingPath 'version.json')
+    if (Test-Path -LiteralPath $targetPath -PathType Container) {
+        [IO.Directory]::Move($targetPath, $backupPath)
+    }
+    try {
+        [IO.Directory]::Move($stagingPath, $targetPath)
+    } catch {
+        if (Test-Path -LiteralPath $backupPath -PathType Container) {
+            [IO.Directory]::Move($backupPath, $targetPath)
+        }
+        throw
+    }
+    if (Test-Path -LiteralPath $backupPath -PathType Container) {
+        $otherFiles = Get-ChildItem -LiteralPath $backupPath -Force | Where-Object { $_.PSIsContainer -or $_.Name -notin $knownFiles }
+        $reparsePoint = (Get-Item -LiteralPath $backupPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint
+        if (-not $otherFiles -and -not $reparsePoint) {
+            Remove-Item -LiteralPath $backupPath -Recurse -Force
+        }
+    }
+    Write-Host "OCR models verified at $targetPath"
+} finally {
+    if (Test-Path -LiteralPath $stagingPath -PathType Container) {
+        Remove-Item -LiteralPath $stagingPath -Recurse -Force
+    }
+}

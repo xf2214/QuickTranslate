@@ -96,4 +96,23 @@ public class ComputeStickyResizeTests
         Assert.True(result.Y >= anchor.Bottom - 4);
         Assert.True(result.Bottom <= work.Bottom);
     }
+
+    [Fact]
+    public void SourceCollapse_CanShrinkHeight_WithoutMovingTheAnchoredEdge()
+    {
+        var anchor = new PhysicalRect(800, 830, 120, 40);
+        var (width, height) = WorkDip(WorkArea1920, 96, 96);
+        var source = string.Join('\n', Enumerable.Repeat("This line remains available in the expanded original.", 15));
+        var expanded = WpfBlockPopupService.ComputeStickyResize(
+            anchor, WorkArea1920, source, "简短的译文。", width, height, 96, 96, default, sourceExpanded: true);
+        var duringStream = WpfBlockPopupService.ComputeStickyResize(
+            anchor, WorkArea1920, source, "简短的译文。", width, height, 96, 96, expanded);
+        var explicitlyCollapsed = WpfBlockPopupService.ComputeStickyResize(
+            anchor, WorkArea1920, source, "简短的译文。", width, height, 96, 96, expanded, allowHeightShrink: true);
+
+        Assert.Equal(expanded, duringStream);
+        Assert.True(explicitlyCollapsed.Height < expanded.Height);
+        Assert.Equal(expanded.Width, explicitlyCollapsed.Width);
+        Assert.Equal(anchor.Top, explicitlyCollapsed.Bottom);
+    }
 }

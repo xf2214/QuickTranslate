@@ -33,14 +33,11 @@ internal static class PopupChrome
     /// <summary>流式出字期间的尾随光标字符。</summary>
     public const string StreamingCursor = "▍";
 
-    public static readonly SolidColorBrush PrimaryText = Frozen(0xFF1C1C1E);
-    public static readonly SolidColorBrush SecondaryText = Frozen(0xFF8E8E93);
-    public static readonly SolidColorBrush SecondaryTextDark = Frozen(0xFF6D6D72);
-    public static readonly SolidColorBrush AccentBlue = Frozen(0xFF007AFF);
-    public static readonly SolidColorBrush SuccessGreen = Frozen(0xFF34C759);
-    public static readonly SolidColorBrush DangerRed = Frozen(0xFFFF3B30);
-    public static readonly SolidColorBrush QuoteBackground = Frozen(0xFFF5F5F7);
-    public static readonly SolidColorBrush Hairline = Frozen(0x1A000000);
+    public static readonly SolidColorBrush PrimaryText = Frozen(0xFF14233B);
+    public static readonly SolidColorBrush SecondaryText = Frozen(0xFF475B75);
+    public static readonly SolidColorBrush AccentBlue = Frozen(0xFF245DC1);
+    public static readonly SolidColorBrush SuccessGreen = Frozen(0xFF177653);
+    public static readonly SolidColorBrush DangerRed = Frozen(0xFFB42334);
 
     private static SolidColorBrush Frozen(uint argb)
     {
@@ -51,7 +48,7 @@ internal static class PopupChrome
     }
 
     /// <summary>
-    /// 页脚按钮在两种模式间切换：详细=文字胶囊（朗读/复制/关闭），简洁=图标胶囊。
+    /// 页脚按钮在两种模式间切换：详细显示文字，简洁显示图标。
     /// WHY：按钮仍由各窗口 XAML 声明（保留 x:Name 与事件绑定），这里只换样式与内容，
     /// 避免动态构建可视树破坏测试中脱离 App 资源实例化窗口的惯例。
     /// </summary>
@@ -60,13 +57,13 @@ internal static class PopupChrome
         if (detailed)
         {
             SetButton(speak, "PopupActionButton", "朗读", iconGlyph: null);
-            SetButton(copy, "PopupActionButton", "复制", iconGlyph: null);
-            SetButton(close, "PopupActionButton", "关闭", iconGlyph: null);
+            SetButton(copy, "PopupCopyButton", "复制", iconGlyph: null);
+            SetButton(close, "PopupDismissButton", "关闭", iconGlyph: null);
         }
         else
         {
             SetButton(speak, "PopupIconActionButton", null, GlyphSpeaker);
-            SetButton(copy, "PopupIconActionButton", null, GlyphCopy);
+            SetButton(copy, "PopupIconCopyButton", null, GlyphCopy);
             SetButton(close, "PopupIconActionButton", null, GlyphClose);
         }
     }
@@ -81,7 +78,6 @@ internal static class PopupChrome
                 Text = iconGlyph,
                 FontFamily = new FontFamily(IconFontFamily),
                 FontSize = 12,
-                Foreground = PrimaryText,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             };

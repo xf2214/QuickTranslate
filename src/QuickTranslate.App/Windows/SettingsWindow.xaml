@@ -11,62 +11,70 @@
         WindowStartupLocation="CenterScreen"
         Title="QuickTranslate 设置"
         Width="660"
-        Height="700"
-        FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI, PingFang SC, sans-serif"
+        Height="680"
+        FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"
         FontSize="13"
-        Foreground="#1D1D1F"
+        Foreground="#14233B"
         Opacity="0"
         UseLayoutRounding="True">
     <Window.Resources>
-        <!-- 颜色资源（macOS 风格色板） -->
-        <SolidColorBrush x:Key="BgAccent" Color="#F5F5F7"/>
+        <!-- 窗口色板 -->
+        <SolidColorBrush x:Key="BgAccent" Color="#F4F7FB"/>
         <SolidColorBrush x:Key="CardBg" Color="#FFFFFF"/>
-        <SolidColorBrush x:Key="CardBorder" Color="#E8E8ED"/>
-        <SolidColorBrush x:Key="TextPrimary" Color="#1D1D1F"/>
-        <SolidColorBrush x:Key="TextSecondary" Color="#6E6E73"/>
-        <SolidColorBrush x:Key="TextTertiary" Color="#86868B"/>
-        <SolidColorBrush x:Key="Brand600" Color="#007AFF"/>
-        <SolidColorBrush x:Key="Brand700" Color="#0066D6"/>
-        <SolidColorBrush x:Key="Brand50" Color="#EAF3FF"/>
-        <SolidColorBrush x:Key="Success" Color="#1F9D55"/>
-        <SolidColorBrush x:Key="Warning" Color="#D97706"/>
-        <SolidColorBrush x:Key="Danger" Color="#FF3B30"/>
+        <SolidColorBrush x:Key="CardBorder" Color="#D7E2EF"/>
+        <SolidColorBrush x:Key="TextPrimary" Color="#14233B"/>
+        <SolidColorBrush x:Key="TextSecondary" Color="#475B75"/>
+        <SolidColorBrush x:Key="Brand600" Color="#245DC1"/>
+        <SolidColorBrush x:Key="Brand50" Color="#EAF2FF"/>
+        <SolidColorBrush x:Key="Success" Color="#17693F"/>
+        <SolidColorBrush x:Key="Warning" Color="#8A4C07"/>
+        <SolidColorBrush x:Key="Danger" Color="#A42636"/>
         <SolidColorBrush x:Key="SuccessBg" Color="#EAF9EF"/>
-        <SolidColorBrush x:Key="WarningBg" Color="#FFF8EB"/>
-        <SolidColorBrush x:Key="DangerBg" Color="#FFEBEA"/>
+        <SolidColorBrush x:Key="WarningBg" Color="#FFF3DD"/>
+        <SolidColorBrush x:Key="DangerBg" Color="#FDECEF"/>
+
+        <Style x:Key="SettingsFocusVisual" TargetType="Control">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate>
+                        <Border BorderBrush="{StaticResource Brand600}"
+                                BorderThickness="1"
+                                CornerRadius="7"
+                                Margin="-3"
+                                IsHitTestVisible="False"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
 
         <!-- Section 卡片 -->
         <Style x:Key="SectionCard" TargetType="Border">
             <Setter Property="Background" Value="{StaticResource CardBg}"/>
             <Setter Property="BorderBrush" Value="{StaticResource CardBorder}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="CornerRadius" Value="10"/>
+            <Setter Property="CornerRadius" Value="12"/>
             <Setter Property="Padding" Value="18 16"/>
-            <Setter Property="Margin" Value="0 0 0 14"/>
+            <Setter Property="Margin" Value="0 0 0 12"/>
             <Setter Property="SnapsToDevicePixels" Value="True"/>
-            <Setter Property="Effect">
-                <Setter.Value>
-                    <DropShadowEffect Color="#3A3A3C" Opacity="0.05" BlurRadius="12" ShadowDepth="1"/>
-                </Setter.Value>
-            </Setter>
         </Style>
 
         <!-- Section 图标容器 -->
         <Style x:Key="SectionIcon" TargetType="Border">
-            <Setter Property="Width" Value="26"/>
-            <Setter Property="Height" Value="26"/>
-            <Setter Property="CornerRadius" Value="7"/>
+            <Setter Property="Width" Value="30"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="CornerRadius" Value="8"/>
             <Setter Property="Margin" Value="0 0 10 0"/>
             <Setter Property="VerticalAlignment" Value="Center"/>
         </Style>
 
-        <!-- 复选框：macOS 圆角方块 + 品牌色填充 -->
+        <!-- 复选框 -->
         <Style x:Key="CompactCheckBox" TargetType="CheckBox">
             <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="Margin" Value="0 0 0 10"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
             <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource SettingsFocusVisual}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="CheckBox">
@@ -78,7 +86,7 @@
                             <Grid Width="18" Height="18" VerticalAlignment="Center">
                                 <Border x:Name="Box" CornerRadius="5"
                                         Background="#FFFFFF"
-                                        BorderBrush="#C9C9CE"
+                                        BorderBrush="#B7C8DC"
                                         BorderThickness="1.5"/>
                                 <Path x:Name="Check"
                                       Data="M 3.8,9.2 L 7.3,12.6 L 14.2,5.4"
@@ -97,10 +105,10 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="Box"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#007AFF" Duration="0:0:0.12"/>
+                                                            To="#245DC1" Duration="0:0:0.12"/>
                                             <ColorAnimation Storyboard.TargetName="Box"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#007AFF" Duration="0:0:0.12"/>
+                                                            To="#245DC1" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
@@ -112,7 +120,7 @@
                                                             To="#FFFFFF" Duration="0:0:0.12"/>
                                             <ColorAnimation Storyboard.TargetName="Box"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#C9C9CE" Duration="0:0:0.12"/>
+                                                            To="#B7C8DC" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
@@ -129,7 +137,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="Box"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#007AFF" Duration="0:0:0.12"/>
+                                                            To="#245DC1" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </MultiTrigger.EnterActions>
@@ -138,7 +146,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="Box"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#C9C9CE" Duration="0:0:0.12"/>
+                                                            To="#B7C8DC" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </MultiTrigger.ExitActions>
@@ -159,12 +167,12 @@
 
         <!-- 次级描述 -->
         <Style x:Key="SettingHint" TargetType="TextBlock">
-            <Setter Property="Foreground" Value="{StaticResource TextTertiary}"/>
-            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="Foreground" Value="{StaticResource TextSecondary}"/>
+            <Setter Property="FontSize" Value="12"/>
             <Setter Property="Margin" Value="0 2 0 0"/>
         </Style>
 
-        <!-- 主要按钮：保存（药丸形） -->
+        <!-- 主要按钮：保存 -->
         <Style x:Key="PrimaryButton" TargetType="Button">
             <Setter Property="Background" Value="{StaticResource Brand600}"/>
             <Setter Property="Foreground" Value="White"/>
@@ -173,6 +181,7 @@
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource SettingsFocusVisual}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -189,7 +198,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#0A84FF" Duration="0:0:0.12"/>
+                                                            To="#1E51AB" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
@@ -198,7 +207,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#007AFF" Duration="0:0:0.12"/>
+                                                            To="#245DC1" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
@@ -209,7 +218,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#0066D6" Duration="0:0:0.12"/>
+                                                            To="#17468F" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
@@ -218,14 +227,14 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#0A84FF" Duration="0:0:0.12"/>
+                                                            To="#1E51AB" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
                             </Trigger>
                             <!-- 禁用是持续状态，瞬切即可 -->
                             <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="B" Property="Background" Value="#B3D7FF"/>
+                                <Setter TargetName="B" Property="Background" Value="#A7BDDE"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -237,11 +246,12 @@
         <Style x:Key="SecondaryButton" TargetType="Button">
             <Setter Property="Background" Value="#FFFFFF"/>
             <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
-            <Setter Property="BorderBrush" Value="#D2D2D7"/>
+            <Setter Property="BorderBrush" Value="#C9D7E7"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Padding" Value="22 7"/>
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource SettingsFocusVisual}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -260,7 +270,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#F5F5F7" Duration="0:0:0.12"/>
+                                                            To="#F4F7FB" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
@@ -280,7 +290,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#EBEBEF" Duration="0:0:0.12"/>
+                                                            To="#E5EDF8" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
@@ -289,10 +299,13 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#F5F5F7" Duration="0:0:0.12"/>
+                                                            To="#F4F7FB" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="B" Property="Opacity" Value="0.55"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -308,6 +321,7 @@
             <Setter Property="Padding" Value="14 6"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource SettingsFocusVisual}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -325,7 +339,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#E8E8ED" Duration="0:0:0.12"/>
+                                                            To="#D7E2EF" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
@@ -349,7 +363,7 @@
         <Style x:Key="StyledTextBox" TargetType="TextBox">
             <Setter Property="Padding" Value="10 6"/>
             <Setter Property="Background" Value="#FFFFFF"/>
-            <Setter Property="BorderBrush" Value="#D2D2D7"/>
+            <Setter Property="BorderBrush" Value="#C9D7E7"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
             <Setter Property="FontSize" Value="13"/>
@@ -379,7 +393,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#AEAEB2" Duration="0:0:0.12"/>
+                                                            To="#8296AE" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </MultiTrigger.EnterActions>
@@ -388,7 +402,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#D2D2D7" Duration="0:0:0.12"/>
+                                                            To="#C9D7E7" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </MultiTrigger.ExitActions>
@@ -400,7 +414,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#007AFF" Duration="0:0:0.12"/>
+                                                            To="#245DC1" Duration="0:0:0.12"/>
                                             <ThicknessAnimation Storyboard.TargetName="B"
                                                                  Storyboard.TargetProperty="BorderThickness"
                                                                  To="1.5" Duration="0:0:0.12"/>
@@ -412,7 +426,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#D2D2D7" Duration="0:0:0.12"/>
+                                                            To="#C9D7E7" Duration="0:0:0.12"/>
                                             <ThicknessAnimation Storyboard.TargetName="B"
                                                                  Storyboard.TargetProperty="BorderThickness"
                                                                  To="1" Duration="0:0:0.12"/>
@@ -429,7 +443,7 @@
         <Style x:Key="StyledPasswordBox" TargetType="PasswordBox">
             <Setter Property="Padding" Value="10 6"/>
             <Setter Property="Background" Value="#FFFFFF"/>
-            <Setter Property="BorderBrush" Value="#D2D2D7"/>
+            <Setter Property="BorderBrush" Value="#C9D7E7"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
             <Setter Property="FontSize" Value="13"/>
@@ -459,7 +473,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#AEAEB2" Duration="0:0:0.12"/>
+                                                            To="#8296AE" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </MultiTrigger.EnterActions>
@@ -468,7 +482,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#D2D2D7" Duration="0:0:0.12"/>
+                                                            To="#C9D7E7" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </MultiTrigger.ExitActions>
@@ -480,7 +494,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#007AFF" Duration="0:0:0.12"/>
+                                                            To="#245DC1" Duration="0:0:0.12"/>
                                             <ThicknessAnimation Storyboard.TargetName="B"
                                                                  Storyboard.TargetProperty="BorderThickness"
                                                                  To="1.5" Duration="0:0:0.12"/>
@@ -492,7 +506,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#D2D2D7" Duration="0:0:0.12"/>
+                                                            To="#C9D7E7" Duration="0:0:0.12"/>
                                             <ThicknessAnimation Storyboard.TargetName="B"
                                                                  Storyboard.TargetProperty="BorderThickness"
                                                                  To="1" Duration="0:0:0.12"/>
@@ -514,13 +528,13 @@
                     <ControlTemplate TargetType="ToggleButton">
                         <Border x:Name="B" CornerRadius="7"
                                 Background="#FFFFFF"
-                                BorderBrush="#D2D2D7"
+                                BorderBrush="#C9D7E7"
                                 BorderThickness="1">
                             <Path x:Name="Arrow"
                                   HorizontalAlignment="Right" VerticalAlignment="Center"
                                   Margin="0 0 10 0"
                                   Data="M 0,0 L 4.5,4.5 L 9,0"
-                                  Stroke="#8E8E93" StrokeThickness="1.6"
+                                  Stroke="#475B75" StrokeThickness="1.6"
                                   StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
                         </Border>
                         <ControlTemplate.Triggers>
@@ -535,7 +549,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#AEAEB2" Duration="0:0:0.12"/>
+                                                            To="#8296AE" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </MultiTrigger.EnterActions>
@@ -544,7 +558,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#D2D2D7" Duration="0:0:0.12"/>
+                                                            To="#C9D7E7" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </MultiTrigger.ExitActions>
@@ -555,7 +569,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#007AFF" Duration="0:0:0.12"/>
+                                                            To="#245DC1" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
@@ -564,7 +578,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.BorderBrush).(SolidColorBrush.Color)"
-                                                            To="#D2D2D7" Duration="0:0:0.12"/>
+                                                            To="#C9D7E7" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
@@ -580,6 +594,7 @@
             <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
             <Setter Property="MinHeight" Value="32"/>
             <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource SettingsFocusVisual}"/>
             <Setter Property="ItemContainerStyle">
                 <Setter.Value>
                     <Style TargetType="ComboBoxItem">
@@ -633,7 +648,7 @@
                                         BorderThickness="1"
                                         Padding="4">
                                     <Border.Effect>
-                                        <DropShadowEffect Color="#1D1D1F" Opacity="0.14" BlurRadius="18" ShadowDepth="2"/>
+                                        <DropShadowEffect Color="#14233B" Opacity="0.14" BlurRadius="18" ShadowDepth="2"/>
                                     </Border.Effect>
                                     <ScrollViewer VerticalScrollBarVisibility="Auto">
                                         <ItemsPresenter/>
@@ -648,6 +663,7 @@
 
         <!-- Radio Button：macOS 圆点样式 -->
         <Style x:Key="QualityRadio" TargetType="RadioButton">
+            <Setter Property="FocusVisualStyle" Value="{StaticResource SettingsFocusVisual}"/>
             <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
             <Setter Property="Margin" Value="0 0 18 0"/>
             <Setter Property="FontSize" Value="13"/>
@@ -662,7 +678,7 @@
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
                             <Grid Width="16" Height="16" VerticalAlignment="Center">
-                                <Ellipse x:Name="Ring" Fill="White" Stroke="#C9C9CE" StrokeThickness="1.5"/>
+                                <Ellipse x:Name="Ring" Fill="White" Stroke="#B7C8DC" StrokeThickness="1.5"/>
                                 <Ellipse x:Name="Dot" Width="8" Height="8"
                                          Fill="{StaticResource Brand600}"
                                          Visibility="Collapsed"/>
@@ -678,7 +694,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="Ring"
                                                             Storyboard.TargetProperty="(Ellipse.Stroke).(SolidColorBrush.Color)"
-                                                            To="#007AFF" Duration="0:0:0.12"/>
+                                                            To="#245DC1" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
@@ -687,7 +703,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="Ring"
                                                             Storyboard.TargetProperty="(Ellipse.Stroke).(SolidColorBrush.Color)"
-                                                            To="#C9C9CE" Duration="0:0:0.12"/>
+                                                            To="#B7C8DC" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
@@ -703,7 +719,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="Ring"
                                                             Storyboard.TargetProperty="(Ellipse.Stroke).(SolidColorBrush.Color)"
-                                                            To="#007AFF" Duration="0:0:0.12"/>
+                                                            To="#245DC1" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </MultiTrigger.EnterActions>
@@ -712,7 +728,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="Ring"
                                                             Storyboard.TargetProperty="(Ellipse.Stroke).(SolidColorBrush.Color)"
-                                                            To="#C9C9CE" Duration="0:0:0.12"/>
+                                                            To="#B7C8DC" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </MultiTrigger.ExitActions>
@@ -723,27 +739,35 @@
             </Setter>
         </Style>
 
-        <!-- 状态行 -->
-        <Style x:Key="StatusRow" TargetType="Grid">
-            <Setter Property="Margin" Value="0 0 0 8"/>
-            <Setter Property="VerticalAlignment" Value="Top"/>
-        </Style>
-
         <!-- 标题行 -->
         <Style x:Key="SectionTitleRow" TargetType="Grid">
             <Setter Property="Margin" Value="0 0 0 12"/>
         </Style>
 
-        <!-- 标题栏关闭按钮（Windows 风格，悬停变红） -->
+        <Style x:Key="SectionTitle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="15"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="AutomationProperties.HeadingLevel" Value="Level2"/>
+        </Style>
+
+        <Style x:Key="StatusLabel" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{StaticResource TextSecondary}"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Margin" Value="0 0 0 4"/>
+        </Style>
+
+        <!-- 标题栏关闭按钮 -->
         <Style x:Key="CaptionCloseButton" TargetType="Button">
-            <Setter Property="Width" Value="46"/>
-            <Setter Property="Height" Value="32"/>
+            <Setter Property="Width" Value="34"/>
+            <Setter Property="Height" Value="34"/>
             <Setter Property="Focusable" Value="False"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="B" Background="Transparent" CornerRadius="0 11 0 0">
+                        <Border x:Name="B" Background="Transparent" CornerRadius="8">
                             <Path x:Name="Icon"
                                   Data="M 0,0 L 10,10 M 10,0 L 0,10"
                                   Stroke="{StaticResource TextSecondary}"
@@ -754,13 +778,13 @@
                         <ControlTemplate.Triggers>
                             <!-- 背景以 120ms 渐变（透明→红）；图标描边为共享资源画刷保持瞬切 -->
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Icon" Property="Stroke" Value="White"/>
+                                <Setter TargetName="Icon" Property="Stroke" Value="{StaticResource Danger}"/>
                                 <Trigger.EnterActions>
                                     <BeginStoryboard>
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#E81123" Duration="0:0:0.12"/>
+                                                            To="#FDECEF" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
@@ -775,13 +799,13 @@
                                 </Trigger.ExitActions>
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="Icon" Property="Stroke" Value="White"/>
+                                <Setter TargetName="Icon" Property="Stroke" Value="{StaticResource Danger}"/>
                                 <Trigger.EnterActions>
                                     <BeginStoryboard>
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#F1707A" Duration="0:0:0.12"/>
+                                                            To="#F9D8E0" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.EnterActions>
@@ -790,7 +814,7 @@
                                         <Storyboard>
                                             <ColorAnimation Storyboard.TargetName="B"
                                                             Storyboard.TargetProperty="(Border.Background).(SolidColorBrush.Color)"
-                                                            To="#E81123" Duration="0:0:0.12"/>
+                                                            To="#FDECEF" Duration="0:0:0.12"/>
                                         </Storyboard>
                                     </BeginStoryboard>
                                 </Trigger.ExitActions>
@@ -807,72 +831,96 @@
         <!-- 圆角卡片主体 -->
         <Border x:Name="RootBorder"
                 Background="{StaticResource BgAccent}"
-                CornerRadius="12"
-                BorderBrush="#E0E0E5"
+                CornerRadius="16"
+                BorderBrush="#CBD9E8"
                 BorderThickness="1"
                 SnapsToDevicePixels="True">
-            <Border.Effect>
-                <DropShadowEffect Color="#000000" Opacity="0.22" BlurRadius="22" ShadowDepth="0"/>
-            </Border.Effect>
             <Grid>
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="46"/>   <!-- 标题栏 -->
+                    <RowDefinition Height="64"/>   <!-- 标题栏 -->
                     <RowDefinition Height="*"/>    <!-- 滚动内容 -->
                     <RowDefinition Height="Auto"/> <!-- 错误提示 -->
                     <RowDefinition Height="Auto"/> <!-- 底部操作栏 -->
                 </Grid.RowDefinitions>
 
                 <!-- 标题栏（可拖拽） -->
-                <Grid Grid.Row="0" MouseLeftButtonDown="OnTitleBarDragMove">
-                    <Border BorderBrush="#E8E8ED" BorderThickness="0 0 0 1"/>
-                    <TextBlock Text="QuickTranslate 设置"
-                               FontSize="13"
-                               FontWeight="SemiBold"
-                               Foreground="{StaticResource TextSecondary}"
-                               HorizontalAlignment="Center"
-                               VerticalAlignment="Center"/>
-                    <Button x:Name="CloseButton"
-                            Style="{StaticResource CaptionCloseButton}"
-                            HorizontalAlignment="Right"
-                            VerticalAlignment="Stretch"
-                            Click="OnCloseClicked"/>
-                </Grid>
+                <Border Grid.Row="0"
+                        Background="{StaticResource CardBg}"
+                        BorderBrush="{StaticResource CardBorder}"
+                        BorderThickness="0 0 0 1"
+                        CornerRadius="15 15 0 0"
+                        Padding="20 0 14 0"
+                        MouseLeftButtonDown="OnTitleBarDragMove">
+                    <DockPanel LastChildFill="True">
+                        <Button x:Name="CloseButton"
+                                DockPanel.Dock="Right"
+                                Style="{StaticResource CaptionCloseButton}"
+                                AutomationProperties.Name="关闭设置"
+                                ToolTip="关闭设置"
+                                VerticalAlignment="Center"
+                                Click="OnCloseClicked"/>
+                        <TextBlock Text="QuickTranslate 设置"
+                                   FontSize="21"
+                                   FontWeight="SemiBold"
+                                   Foreground="{StaticResource TextPrimary}"
+                                   AutomationProperties.HeadingLevel="Level1"
+                                   VerticalAlignment="Center"/>
+                    </DockPanel>
+                </Border>
 
                 <!-- 滚动内容区 -->
                 <ScrollViewer Grid.Row="1"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled"
-                              Padding="20 16 16 8"
+                              Padding="20 14 14 12"
                               x:Name="ContentScroll">
                     <StackPanel>
 
-                        <!-- STATUS STRIP — 紧凑单页方案 B 顶部状态条 -->
-                        <Border Background="#FFFFFF" BorderBrush="{StaticResource CardBorder}" BorderThickness="1" CornerRadius="10" Padding="16,10,16,11" Margin="0,0,0,14">
-                            <Border.Effect>
-                                <DropShadowEffect Color="#3A3A3C" Opacity="0.05" BlurRadius="12" ShadowDepth="1"/>
-                            </Border.Effect>
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                    <TextBlock Text="OCR 引擎" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
-                                    <TextBlock x:Name="OcrEngineName" Text="检测中..." FontSize="12" Foreground="{StaticResource TextPrimary}" Margin="6,0,0,0" VerticalAlignment="Center"/>
-                                    <Border x:Name="OcrEngineBadge" CornerRadius="10" Padding="10,3" Background="{StaticResource WarningBg}" Margin="8,0,0,0" VerticalAlignment="Center">
-                                        <TextBlock x:Name="OcrEngineStatus" Text="未知" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Warning}"/>
-                                    </Border>
+                        <!-- 系统状态 -->
+                        <Border Style="{StaticResource SectionCard}" Padding="18 12">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1*"/>
+                                    <ColumnDefinition Width="1.3*"/>
+                                    <ColumnDefinition Width="0.46*"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0 0 14 0">
+                                    <TextBlock Text="OCR 引擎" Style="{StaticResource StatusLabel}"/>
+                                    <DockPanel LastChildFill="True">
+                                        <Border x:Name="OcrEngineBadge"
+                                                DockPanel.Dock="Right"
+                                                CornerRadius="6" Padding="7 2"
+                                                Background="{StaticResource WarningBg}"
+                                                Margin="8 0 0 0" VerticalAlignment="Top">
+                                            <TextBlock x:Name="OcrEngineStatus" Text="未知" FontSize="11"
+                                                       FontWeight="SemiBold" Foreground="{StaticResource Warning}"/>
+                                        </Border>
+                                        <TextBlock x:Name="OcrEngineName" Text="检测中…"
+                                                   FontWeight="SemiBold" TextWrapping="Wrap"
+                                                   VerticalAlignment="Center"/>
+                                    </DockPanel>
                                 </StackPanel>
-                                <Border Width="1" Background="#E8E8ED" Margin="14,2" Height="16" VerticalAlignment="Center"/>
-                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                    <TextBlock Text="热键注册" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
-                                    <TextBlock x:Name="HotkeyStatusText" Text="单词: Alt+1  区域: Alt+2" FontSize="12" Foreground="{StaticResource TextPrimary}" Margin="6,0,0,0" VerticalAlignment="Center"/>
-                                    <Border x:Name="HotkeyBadge" CornerRadius="10" Padding="10,3" Background="{StaticResource SuccessBg}" Margin="8,0,0,0" VerticalAlignment="Center">
-                                        <TextBlock Text="已生效" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource Success}"/>
-                                    </Border>
-                                </StackPanel>
-                                <Border Width="1" Background="#E8E8ED" Margin="14,2" Height="16" VerticalAlignment="Center"/>
-                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                    <TextBlock Text="程序版本" FontSize="12" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
-                                    <TextBlock x:Name="AppVersionText" Text="v1.2.0" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}" Margin="6,0,0,0" VerticalAlignment="Center"/>
-                                </StackPanel>
-                            </StackPanel>
+                                <Border Grid.Column="1"
+                                        BorderBrush="{StaticResource CardBorder}"
+                                        BorderThickness="1 0 0 0"
+                                        Padding="14 0">
+                                    <StackPanel>
+                                        <TextBlock Text="全局热键" Style="{StaticResource StatusLabel}"/>
+                                        <TextBlock x:Name="HotkeyStatusText" Text="单词: Alt+1  区域: Alt+2"
+                                                   FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+                                <Border Grid.Column="2"
+                                        BorderBrush="{StaticResource CardBorder}"
+                                        BorderThickness="1 0 0 0"
+                                        Padding="14 0 0 0">
+                                    <StackPanel>
+                                        <TextBlock Text="程序版本" Style="{StaticResource StatusLabel}"/>
+                                        <TextBlock x:Name="AppVersionText"
+                                                   FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+                            </Grid>
                         </Border>
 
                         <!-- S1: 翻译服务 -->
@@ -883,16 +931,13 @@
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <Border Grid.Column="0" Style="{StaticResource SectionIcon}" Background="#E7F1FF">
+                                    <Border Grid.Column="0" Style="{StaticResource SectionIcon}" Background="{StaticResource Brand50}">
                                         <!-- Segoe Fluent Icons 锁（E72E，对应 API Key 安全） -->
-                                        <TextBlock Text="&#xE72E;" FontFamily="Segoe Fluent Icons" FontSize="13" Foreground="#007AFF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        <TextBlock Text="&#xE72E;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{StaticResource Brand600}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                     </Border>
                                     <TextBlock Grid.Column="1"
                                                Text="翻译服务"
-                                               FontSize="14"
-                                               FontWeight="SemiBold"
-                                               Foreground="{StaticResource TextPrimary}"
-                                               VerticalAlignment="Center"/>
+                                               Style="{StaticResource SectionTitle}"/>
                                 </Grid>
 
                                 <Grid Margin="0 0 0 10">
@@ -900,12 +945,13 @@
                                         <ColumnDefinition Width="96"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0"
+                                    <TextBlock Grid.Column="0" x:Name="TranslationProviderLabel"
                                                Text="翻译引擎"
                                                Style="{StaticResource SettingLabel}"
                                                VerticalAlignment="Center"/>
                                     <ComboBox Grid.Column="1"
                                               x:Name="TranslationProviderBox"
+                                              AutomationProperties.LabeledBy="{Binding ElementName=TranslationProviderLabel}"
                                               Style="{StaticResource StyledComboBox}"
                                               SelectionChanged="OnTranslationProviderChanged">
                                         <ComboBoxItem Content="自定义大模型（OpenAI 兼容 · 推荐）" Tag="CustomOpenAi"/>
@@ -920,32 +966,32 @@
                                             <ColumnDefinition Width="96"/>
                                             <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Grid.Column="0"
+                                        <TextBlock Grid.Column="0" x:Name="CustomLlmBaseUrlLabel"
                                                    Text="API 地址"
                                                    Style="{StaticResource SettingLabel}"/>
                                         <TextBox Grid.Column="1"
                                                  x:Name="CustomLlmBaseUrlBox"
+                                                 AutomationProperties.LabeledBy="{Binding ElementName=CustomLlmBaseUrlLabel}"
                                                  Style="{StaticResource StyledTextBox}"
                                                  Margin="0 0 0 2"/>
                                     </Grid>
                                     <TextBlock Text="填写基地址或完整 /chat/completions 地址"
-                                               ToolTip="OpenAI 兼容端点，例如 https://api.openai.com/v1、https://api.deepseek.com/v1 或本地 http://127.0.0.1:11434/v1（Ollama）。基地址会补全 /chat/completions；完整端点和查询参数会保留。常见服务的基地址需包含 /v1。"
+                                               ToolTip="支持云端 HTTPS 和本地无鉴权 HTTP（例如 http://127.0.0.1:11434/v1）。基地址会补全 /chat/completions。常见服务的基地址需要 /v1。API Key 请填写在下方。"
                                                Style="{StaticResource SettingHint}"
                                                Margin="96 0 0 8"
-                                               TextWrapping="NoWrap"
-                                               TextTrimming="CharacterEllipsis"
-                                               MaxHeight="16"/>
+                                               TextWrapping="Wrap"/>
 
                                     <Grid Margin="0 0 0 8">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="96"/>
                                             <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Grid.Column="0"
+                                        <TextBlock Grid.Column="0" x:Name="CustomLlmModelLabel"
                                                    Text="模型名称"
                                                    Style="{StaticResource SettingLabel}"/>
                                         <TextBox Grid.Column="1"
                                                  x:Name="CustomLlmModelBox"
+                                                 AutomationProperties.LabeledBy="{Binding ElementName=CustomLlmModelLabel}"
                                                  Style="{StaticResource StyledTextBox}"
                                                  Margin="0 0 0 2"/>
                                     </Grid>
@@ -953,9 +999,7 @@
                                                ToolTip="例如 gpt-4o-mini、deepseek-chat、qwen2.5:7b。支持任何 OpenAI 兼容服务（vLLM / Ollama / one-api / 各云厂商）。"
                                                Style="{StaticResource SettingHint}"
                                                Margin="96 0 0 10"
-                                               TextWrapping="NoWrap"
-                                               TextTrimming="CharacterEllipsis"
-                                               MaxHeight="16"/>
+                                               TextWrapping="Wrap"/>
 
                                     <CheckBox x:Name="CustomLlmRequireApiKeyCheckBox"
                                               Content="使用 API Key 鉴权"
@@ -996,33 +1040,34 @@
                                     </Grid>
                                 </StackPanel>
 
-                                <Grid Margin="0 0 0 8">
+                                <Grid Margin="0 0 0 4">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="96"/>
                                         <ColumnDefinition Width="*"/>
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0"
+                                    <TextBlock Grid.Column="0" x:Name="ApiKeyLabel"
                                                Text="API Key"
                                                Style="{StaticResource SettingLabel}"/>
                                     <PasswordBox Grid.Column="1"
                                                  x:Name="ApiKeyBox"
+                                                 AutomationProperties.LabeledBy="{Binding ElementName=ApiKeyLabel}"
                                                  PasswordChar="*"
                                                  Style="{StaticResource StyledPasswordBox}"
                                                  Margin="0 0 10 0"/>
                                     <Border Grid.Column="2"
                                             x:Name="ApiKeyStatusBadge"
-                                            CornerRadius="10"
-                                            Padding="10 3"
-                                            Background="{StaticResource SuccessBg}"
-                                            Margin="0 0 8 0"
+                                            CornerRadius="6"
+                                            Padding="8 2"
+                                            Background="{StaticResource WarningBg}"
+                                            Margin="0 0 10 0"
                                             VerticalAlignment="Center">
                                         <TextBlock x:Name="ApiKeyStatusText"
                                                    Text="未填"
                                                    FontSize="11"
                                                    FontWeight="SemiBold"
-                                                   Foreground="{StaticResource TextSecondary}"/>
+                                                   Foreground="{StaticResource Warning}"/>
                                     </Border>
                                     <Button Grid.Column="3"
                                             x:Name="ClearApiKeyButton"
@@ -1031,12 +1076,11 @@
                                             Padding="14 5"
                                             FontSize="12"/>
                                 </Grid>
-                                <TextBlock Text="DPAPI 加密存储，绝不明文落盘"
-                                           ToolTip="自定义大模型：填服务的 Key；无鉴权本地服务请关闭 API Key 鉴权。Qwen-MT：填 DashScope Key。启用鉴权却留空时使用演示翻译。"
+                                <TextBlock Text="密钥按服务和地址加密保存，升级后请重新填写旧密钥"
+                                           ToolTip="自定义大模型填写当前地址的 Key，Qwen-MT 填写 DashScope Key。本地无鉴权服务可关闭 API Key 鉴权。"
                                            Style="{StaticResource SettingHint}"
-                                           TextWrapping="NoWrap"
-                                           TextTrimming="CharacterEllipsis"
-                                           MaxHeight="16"/>
+                                           Margin="96 2 0 0"
+                                           TextWrapping="Wrap"/>
                                 <CheckBox x:Name="DisableSystemProxyCheckBox"
                                           Content="不使用系统代理（直连，本地 Ollama 推荐勾选）"
                                           Style="{StaticResource CompactCheckBox}"
@@ -1054,14 +1098,11 @@
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
                                     <Border Grid.Column="0" Style="{StaticResource SectionIcon}" Background="#E6F7EE">
-                                        <TextBlock Text="&#xE774;" FontFamily="Segoe Fluent Icons" FontSize="13" Foreground="#34C759" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        <TextBlock Text="&#xE774;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{StaticResource Success}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                     </Border>
                                     <TextBlock Grid.Column="1"
                                                Text="翻译与显示"
-                                               FontSize="14"
-                                               FontWeight="SemiBold"
-                                               Foreground="{StaticResource TextPrimary}"
-                                               VerticalAlignment="Center"/>
+                                               Style="{StaticResource SectionTitle}"/>
                                 </Grid>
 
                                 <Grid Margin="0 0 0 12">
@@ -1069,11 +1110,12 @@
                                         <ColumnDefinition Width="96"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0"
+                                    <TextBlock Grid.Column="0" x:Name="TargetLanguageLabel"
                                                Text="目标语言"
                                                Style="{StaticResource SettingLabel}"/>
                                     <ComboBox Grid.Column="1"
                                               x:Name="TargetLanguageBox"
+                                              AutomationProperties.LabeledBy="{Binding ElementName=TargetLanguageLabel}"
                                               Style="{StaticResource StyledComboBox}">
                                         <ComboBoxItem Content="中文简体 (zh-CN)" Tag="zh-CN"/>
                                         <ComboBoxItem Content="英语 (en-US)" Tag="en"/>
@@ -1117,9 +1159,7 @@
                                         <TextBlock Text="Fast 响应最快、用量少；Best 输出更准确但稍慢。Balanced 取折中。"
                                                    ToolTip="Fast 响应最快、用量少；Best 输出更准确但稍慢。Balanced 取折中。"
                                                    Style="{StaticResource SettingHint}"
-                                                   TextWrapping="NoWrap"
-                                                   TextTrimming="CharacterEllipsis"
-                                                   MaxHeight="16"/>
+                                                   TextWrapping="Wrap"/>
                                     </StackPanel>
                                 </Grid>
 
@@ -1128,12 +1168,13 @@
                                         <ColumnDefinition Width="96"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0"
+                                    <TextBlock Grid.Column="0" x:Name="PopupDisplayStyleLabel"
                                                Text="弹窗显示样式"
                                                Style="{StaticResource SettingLabel}"
                                                VerticalAlignment="Center"/>
                                     <ComboBox Grid.Column="1"
                                               x:Name="PopupDisplayStyleBox"
+                                              AutomationProperties.LabeledBy="{Binding ElementName=PopupDisplayStyleLabel}"
                                               Style="{StaticResource StyledComboBox}">
                                         <ComboBoxItem Content="简洁" Tag="compact"/>
                                         <ComboBoxItem Content="详细" Tag="detailed"/>
@@ -1143,9 +1184,7 @@
                                            ToolTip="详细显示来源标签与文字按钮，简洁隐藏元信息并使用图标按钮；下次弹窗生效。"
                                            Style="{StaticResource SettingHint}"
                                            Margin="96 4 0 12"
-                                           TextWrapping="NoWrap"
-                                           TextTrimming="CharacterEllipsis"
-                                           MaxHeight="16"/>
+                                           TextWrapping="Wrap"/>
 
                                 <TextBlock Text="选项"
                                            Foreground="{StaticResource TextPrimary}"
@@ -1184,15 +1223,12 @@
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <Border Grid.Column="0" Style="{StaticResource SectionIcon}" Background="#FFF4E5">
-                                        <TextBlock Text="&#xE9F3;" FontFamily="Segoe Fluent Icons" FontSize="13" Foreground="#FF9500" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    <Border Grid.Column="0" Style="{StaticResource SectionIcon}" Background="{StaticResource WarningBg}">
+                                        <TextBlock Text="&#xE9F3;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{StaticResource Warning}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                     </Border>
                                     <TextBlock Grid.Column="1"
                                                Text="性能"
-                                               FontSize="14"
-                                               FontWeight="SemiBold"
-                                               Foreground="{StaticResource TextPrimary}"
-                                               VerticalAlignment="Center"/>
+                                               Style="{StaticResource SectionTitle}"/>
                                 </Grid>
 
                                 <CheckBox x:Name="HardwareAccelerationCheckBox"
@@ -1207,7 +1243,7 @@
                         </Border>
 
                         <!-- S4: 全局热键 -->
-                        <Border Style="{StaticResource SectionCard}" Margin="0 0 0 14">
+                        <Border Style="{StaticResource SectionCard}">
                             <StackPanel>
                                 <Grid Style="{StaticResource SectionTitleRow}">
                                     <Grid.ColumnDefinitions>
@@ -1215,14 +1251,11 @@
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
                                     <Border Grid.Column="0" Style="{StaticResource SectionIcon}" Background="#F3EDFF">
-                                        <TextBlock Text="&#xE765;" FontFamily="Segoe Fluent Icons" FontSize="13" Foreground="#7C5CE0" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        <TextBlock Text="&#xE765;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="#6650A4" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                     </Border>
                                     <TextBlock Grid.Column="1"
                                                Text="全局热键"
-                                               FontSize="14"
-                                               FontWeight="SemiBold"
-                                               Foreground="{StaticResource TextPrimary}"
-                                               VerticalAlignment="Center"/>
+                                               Style="{StaticResource SectionTitle}"/>
                                 </Grid>
 
                                 <!-- Word 热键行 -->
@@ -1232,13 +1265,14 @@
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                        <TextBlock Text="单词翻译"
+                                        <TextBlock x:Name="WordHotkeyLabel" Text="单词翻译"
                                                    Style="{StaticResource SettingLabel}"/>
                                         <TextBlock Text="Alt + 1（默认）"
                                                    Style="{StaticResource SettingHint}"/>
                                     </StackPanel>
                                     <controls:HotkeyRecorder Grid.Column="1"
                                                              x:Name="WordHotkeyRecorder"
+                                                             AutomationProperties.LabeledBy="{Binding ElementName=WordHotkeyLabel}"
                                                              VerticalAlignment="Center"/>
                                 </Grid>
 
@@ -1249,13 +1283,14 @@
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                                        <TextBlock Text="区域句子翻译"
+                                        <TextBlock x:Name="BlockHotkeyLabel" Text="区域句子翻译"
                                                    Style="{StaticResource SettingLabel}"/>
                                         <TextBlock Text="Alt + 2（默认）"
                                                    Style="{StaticResource SettingHint}"/>
                                     </StackPanel>
                                     <controls:HotkeyRecorder Grid.Column="1"
                                                              x:Name="BlockHotkeyRecorder"
+                                                             AutomationProperties.LabeledBy="{Binding ElementName=BlockHotkeyLabel}"
                                                              VerticalAlignment="Center"/>
                                 </Grid>
 
@@ -1269,9 +1304,7 @@
                                            ToolTip="提示：按「录制」后直接在键盘按下新的热键组合，松开即保存到输入框。"
                                            Style="{StaticResource SettingHint}"
                                            Margin="0 8 0 0"
-                                           TextWrapping="NoWrap"
-                                           TextTrimming="CharacterEllipsis"
-                                           MaxHeight="16"/>
+                                           TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
 
@@ -1283,15 +1316,12 @@
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <Border Grid.Column="0" Style="{StaticResource SectionIcon}" Background="#EBF3FF">
-                                        <TextBlock Text="&#xE74D;" FontFamily="Segoe Fluent Icons" FontSize="13" Foreground="#007AFF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    <Border Grid.Column="0" Style="{StaticResource SectionIcon}" Background="{StaticResource Brand50}">
+                                        <TextBlock Text="&#xE74D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14" Foreground="{StaticResource Brand600}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                     </Border>
                                     <TextBlock Grid.Column="1"
                                                Text="存储与缓存"
-                                               FontSize="14"
-                                               FontWeight="SemiBold"
-                                               Foreground="{StaticResource TextPrimary}"
-                                               VerticalAlignment="Center"/>
+                                               Style="{StaticResource SectionTitle}"/>
                                 </Grid>
 
                                 <Grid Margin="0 0 0 10">
@@ -1364,8 +1394,10 @@
 
                 <!-- 底部操作栏 -->
                 <Border Grid.Row="3"
-                        BorderBrush="#E8E8ED"
+                        Background="{StaticResource CardBg}"
+                        BorderBrush="{StaticResource CardBorder}"
                         BorderThickness="0 1 0 0"
+                        CornerRadius="0 0 15 15"
                         Padding="20 12">
                     <Grid VerticalAlignment="Center">
                         <Grid.ColumnDefinitions>
@@ -1394,7 +1426,7 @@
 
         <!-- Toast 覆盖层（悬浮于内容之上，底部居中） -->
         <Border x:Name="ToastBorder"
-                Background="#1D1D1F"
+                Background="#14233B"
                 CornerRadius="11"
                 Padding="20 12"
                 HorizontalAlignment="Center"

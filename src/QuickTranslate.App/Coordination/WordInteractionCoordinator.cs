@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Geometry;
+using QuickTranslate.Core.Ocr;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Core.Selection;
 using QuickTranslate.Core.Translation;
@@ -14,12 +15,14 @@ public class WordInteractionCoordinator : IInteractionCoordinator
     {
         public Guid Id { get; }
         public CancellationTokenSource Cts { get; }
+        public CancellationToken Token { get; }
         public AppState State { get; set; }
 
         public OperationSlot(Guid id, CancellationTokenSource cts, AppState state)
         {
             Id = id;
             Cts = cts;
+            Token = cts.Token;
             State = state;
         }
     }
@@ -38,9 +41,9 @@ public class WordInteractionCoordinator : IInteractionCoordinator
     private readonly IOptions<AppSettings> _settings;
     private readonly ILogger<WordInteractionCoordinator> _logger;
     private readonly ISelectedTextProbe? _selectedTextProbe;
+    private readonly InteractionSession _session;
 
     private volatile OperationSlot? _current;
-    private readonly object _stateLock = new();
 
     // 翻译前让选定框至少可见的时长（毫秒）：本地词典/缓存瞬时翻译时，
     // 若不等一拍就弹结果，用户会完全看不到“指示翻译范围”的选定框。
@@ -64,8 +67,6 @@ public class WordInteractionCoordinator : IInteractionCoordinator
     // 延迟翻倍），且截边字形产生 'Tra'/'QkTransa' 类碎片词。首捕宽度加倍后绝大多数
     // 场景一轮完成；重抓逻辑仍以实际行高兜底，只增不减。
     private const double InitialCaptureWidthFactor = 2.0;
-
-    private CancellationTokenSource? _selectionAutoHideCts;
 
     private static PhysicalSize WordCaptureSize(int lineHeight)
     {
@@ -92,7 +93,8 @@ public class WordInteractionCoordinator : IInteractionCoordinator
         IOptions<AppSettings> settings,
         ILogger<WordInteractionCoordinator> logger,
         IStatusIndicatorService? statusIndicator = null,
-        ISelectedTextProbe? selectedTextProbe = null)
+        ISelectedTextProbe? selectedTextProbe = null,
+        InteractionSession? session = null)
     {
         _appLifecycle = appLifecycle;
         _hotkeyBroker = hotkeyBroker;
@@ -107,6 +109,7 @@ public class WordInteractionCoordinator : IInteractionCoordinator
         _statusIndicator = statusIndicator;
         _settings = settings;
         _logger = logger;
+        _session = session ?? new InteractionSession();
 
         _selectedTextProbe = selectedTextProbe;
         _hotkeyBroker.HotkeyFired += OnHotkeyFired;
@@ -151,7 +154,7 @@ public class WordInteractionCoordinator : IInteractionCoordinator
 
     private async Task RunWordPipeline()
     {
-        var cursor = _cursorService.GetPhysicalCursorPos(out var monitorId);
+        var cursor = _cursorService.GetPhysicalCursorPos();
         var monitorInfo = _monitorService.TryGetMonitorFromPoint(cursor)
                           ?? _monitorService.TryGetPrimary()
                           ?? throw new InvalidOperationException("No monitor available");
@@ -163,17 +166,12 @@ public class WordInteractionCoordinator : IInteractionCoordinator
         PhysicalRect? captureRegion = null;
 
         var newSlot = new OperationSlot(Guid.NewGuid(), new CancellationTokenSource(), AppState.Capturing);
-        var oldSlot = Interlocked.Exchange(ref _current, newSlot);
-        if (oldSlot != null)
+        _session.Begin(this, () => ClearWordOperation(returnIdle: true), () =>
         {
-            oldSlot.Cts.Cancel();
-            oldSlot.Cts.Dispose();
-        }
-
-        SetState(newSlot, AppState.Capturing);
-
-        // 立即显示"识别中"反馈：OCR 首次推理可达数百毫秒，无反馈会被误以为热键失灵
-        _statusIndicator?.Show(mid, new PhysicalRect(cursor.X - 4, cursor.Y - 4, 8, 8), dpiX, dpiY, "正在识别…");
+            _current = newSlot;
+            SetState(newSlot, AppState.Capturing);
+            _statusIndicator?.Show(mid, new PhysicalRect(cursor.X - 4, cursor.Y - 4, 8, 8), dpiX, dpiY, "正在识别…");
+        });
 
         try
         {
@@ -184,7 +182,7 @@ public class WordInteractionCoordinator : IInteractionCoordinator
             {
                 if (IsStaleOrCanceled(newSlot)) return;
                 // 选中文本命中：跳过截屏/OCR/选词，也跳过 250ms hold（用户显式选中无需展示识别范围）
-                _overlayService.Show(probeSel.Box, mid, dpiX, dpiY);
+                Commit(newSlot, () => _overlayService.Show(probeSel.Box, mid, dpiX, dpiY));
                 selectionBox = probeSel.Box;
                 long overlayShownAt = Environment.TickCount64;
                 if (IsStaleOrCanceled(newSlot)) return;
@@ -200,28 +198,31 @@ public class WordInteractionCoordinator : IInteractionCoordinator
             int clipMargin = DpiScale.Px(EdgeClipMargin, dpiX);
 
             SelectionResult sel;
+            PhysicalSize? retrySize = null;
+            int retryLineHeight = estLineHeight;
             var initialSize = WordCaptureSize(estLineHeight);
             using (var firstFrame = await _captureService.CaptureAroundAsync(
                 cursor,
                 new PhysicalSize(
                     (int)Math.Round(initialSize.Width * InitialCaptureWidthFactor),
                     initialSize.Height),
-                newSlot.Cts.Token).ConfigureAwait(false))
+                newSlot.Token).ConfigureAwait(false))
             {
                 captureRegion = firstFrame.Region;
                 if (IsStaleOrCanceled(newSlot)) return;
 
-                // 选取前先出范围框：虚线标出本次截图范围，让用户知道将识别哪片区域
-                _overlayService.Show(captureRegion.Value, mid, dpiX, dpiY, preview: true);
-
-                SetState(newSlot, AppState.Ocr);
+                Commit(newSlot, () =>
+                {
+                    _overlayService.Show(firstFrame.Region, mid, dpiX, dpiY, preview: true);
+                    SetState(newSlot, AppState.Ocr);
+                });
                 // 焦点带限定：取词只用光标所在行，带外行不跑 rec（扩抓后行多时收益显著）
                 // 单词链路恒走 CPU：即使大面积/高DPI/UseHardwareAcceleration=true 也不进 DML
                 var ocr = await _ocrEngine.RecognizeAsync(
-                    firstFrame, WordFocusBand(cursor, estLineHeight, firstFrame.Region), newSlot.Cts.Token, forceCpu: true).ConfigureAwait(false);
+                    firstFrame, WordFocusBand(cursor, estLineHeight, firstFrame.Region), newSlot.Token, forceCpu: true).ConfigureAwait(false);
                 if (IsStaleOrCanceled(newSlot)) return;
 
-                SetState(newSlot, AppState.Selecting);
+                Commit(newSlot, () => SetState(newSlot, AppState.Selecting));
                 sel = _wordSelector.SelectWord(ocr, cursor, null);
                 LogWordSelection(sel, cursor, dpiX, dpiY, ocr.Lines.Count, captureRegion, "first");
                 if (IsStaleOrCanceled(newSlot)) return;
@@ -248,42 +249,39 @@ public class WordInteractionCoordinator : IInteractionCoordinator
                     var computed = WordCaptureSize(anchorLineHeight);
                     bool expandW = sel.NoTextFound || TouchesHorizontalEdge(sel.Box, captureRegion.Value, clipMargin) || (offCursor && nearLineTouchesH);
                     bool expandH = sel.NoTextFound || TouchesVerticalEdge(sel.Box, captureRegion.Value, clipMargin) || (offCursor && nearLineTouchesV);
-                    var retrySize = new PhysicalSize(
+                    retrySize = new PhysicalSize(
                         Math.Max(expandW ? captureRegion.Value.Width * 2 : captureRegion.Value.Width, computed.Width),
                         Math.Max(expandH ? captureRegion.Value.Height * 2 : captureRegion.Value.Height, computed.Height));
-                    using var retryFrame = await _captureService.CaptureAroundAsync(
-                        cursor, retrySize, newSlot.Cts.Token).ConfigureAwait(false);
-                    captureRegion = retryFrame.Region;
-                    if (IsStaleOrCanceled(newSlot)) return;
-
-                    _overlayService.Show(captureRegion.Value, mid, dpiX, dpiY, preview: true);
-
-                    var retryOcr = await _ocrEngine.RecognizeAsync(
-                        retryFrame, WordFocusBand(cursor, Math.Max(estLineHeight, anchorLineHeight), retryFrame.Region), newSlot.Cts.Token, forceCpu: true).ConfigureAwait(false);
-                    if (IsStaleOrCanceled(newSlot)) return;
-
-                    sel = _wordSelector.SelectWord(retryOcr, cursor, null);
-                    LogWordSelection(sel, cursor, dpiX, dpiY, retryOcr.Lines.Count, captureRegion, "retry");
-                    if (IsStaleOrCanceled(newSlot)) return;
+                    retryLineHeight = Math.Max(estLineHeight, anchorLineHeight);
                 }
             }
 
-            SetState(newSlot, AppState.OverlayVisible);
+            if (retrySize is { } size)
+            {
+                using var retryFrame = await _captureService.CaptureAroundAsync(
+                    cursor, size, newSlot.Token).ConfigureAwait(false);
+                if (IsStaleOrCanceled(newSlot)) return;
+
+                Commit(newSlot, () => _overlayService.Show(retryFrame.Region, mid, dpiX, dpiY, preview: true));
+
+                var retryOcr = await _ocrEngine.RecognizeAsync(
+                    retryFrame, WordFocusBand(cursor, retryLineHeight, retryFrame.Region), newSlot.Token, forceCpu: true).ConfigureAwait(false);
+                if (IsStaleOrCanceled(newSlot)) return;
+
+                var retrySelection = _wordSelector.SelectWord(retryOcr, cursor, null);
+                LogWordSelection(retrySelection, cursor, dpiX, dpiY, retryOcr.Lines.Count, retryFrame.Region, "retry");
+                if (IsStaleOrCanceled(newSlot)) return;
+                if (sel.NoTextFound || !retrySelection.NoTextFound)
+                {
+                    sel = retrySelection;
+                    captureRegion = retryFrame.Region;
+                }
+            }
+
             if (sel.NoTextFound)
             {
-                _overlayService.HideAll();
-                _statusIndicator?.Hide();
-                PhysicalRect hintBox = captureRegion ?? new PhysicalRect(cursor.X - 150, cursor.Y - 60, 300, 120);
-                if (!IsStaleOrCanceled(newSlot))
-                {
-                    _popupService.ShowError(mid, hintBox, dpiX, dpiY,
-                        "未检测到可翻译的文字，请将鼠标移到单词或文字上再按 Alt+1", newSlot.Id);
-                }
-                else
-                {
-                    _popupService.HideAll();
-                }
-                SetState(null, AppState.Idle);
+                ShowFailure(newSlot, mid, captureRegion, dpiX, dpiY,
+                    "未检测到可翻译的文字，请将鼠标移到文字上再按单词快捷键");
                 return;
             }
 
@@ -294,7 +292,11 @@ public class WordInteractionCoordinator : IInteractionCoordinator
                 sel = sel with { Box = ClampToRegion(sel.Box, captureRegion.Value) };
             }
 
-            _overlayService.Show(sel.Box, mid, dpiX, dpiY);
+            Commit(newSlot, () =>
+            {
+                SetState(newSlot, AppState.OverlayVisible);
+                _overlayService.Show(sel.Box, mid, dpiX, dpiY);
+            });
             selectionBox = sel.Box;
             long overlayShownAt2 = Environment.TickCount64;
 
@@ -305,73 +307,43 @@ public class WordInteractionCoordinator : IInteractionCoordinator
         catch (TranslationException te)
         {
             _logger.LogWarning("Word pipeline translation error: Code={Code}, Message={Message}", te.ErrorCode, te.Message);
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            var errorBox = selectionBox ?? captureRegion;
-            if (errorBox.HasValue && !IsStaleOrCanceled(newSlot))
-            {
-                _popupService.ShowError(mid, errorBox.Value, dpiX, dpiY, TranslationErrorMessage.ForCode(te.ErrorCode), newSlot.Id);
-            }
-            else
-            {
-                _popupService.HideAll();
-            }
-            SetState(null, AppState.Idle);
+            ShowFailure(newSlot, mid, selectionBox ?? captureRegion, dpiX, dpiY, TranslationErrorMessage.ForCode(te.ErrorCode));
         }
-        catch (Core.Ocr.OcrException oex) when (oex.ErrorCode == Core.Ocr.OcrErrorCode.Cancelled)
+        catch (OcrException oex) when (oex.ErrorCode == OcrErrorCode.Cancelled)
         {
             _logger.LogDebug("Operation {Id} OCR cancelled", newSlot.Id);
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            _popupService.HideAll();
-            SetState(null, AppState.Idle);
+            Commit(newSlot, () => CancelAll(returnIdle: true));
         }
-        catch (Core.Ocr.OcrException oex)
+        catch (OcrException oex)
         {
             _logger.LogError(oex, "Word pipeline OCR error: Code={Code}", oex.ErrorCode);
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            var errorBox = selectionBox ?? captureRegion;
-            if (errorBox.HasValue && !IsStaleOrCanceled(newSlot))
-            {
-                var msg = oex.ErrorCode switch
-                {
-                    Core.Ocr.OcrErrorCode.ModelLoadFailed => "OCR 模型加载失败",
-                    Core.Ocr.OcrErrorCode.InferenceFailed => "OCR 识别失败，请重试",
-                    _ => "OCR 处理失败"
-                };
-                _popupService.ShowError(mid, errorBox.Value, dpiX, dpiY, msg, newSlot.Id);
-            }
-            else
-            {
-                _popupService.HideAll();
-            }
-            SetState(null, AppState.Idle);
+            var box = selectionBox ?? captureRegion ?? new PhysicalRect(cursor.X - 4, cursor.Y - 4, 8, 8);
+            ShowFailure(newSlot, mid, box, dpiX, dpiY, OcrFailureMessage.ForCode(oex.ErrorCode));
         }
         catch (OperationCanceledException)
         {
             _logger.LogDebug("Operation {Id} cancelled", newSlot.Id);
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            _popupService.HideAll();
-            SetState(null, AppState.Idle);
+            Commit(newSlot, () => CancelAll(returnIdle: true));
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Word pipeline error");
+            ShowFailure(newSlot, mid, selectionBox ?? captureRegion, dpiX, dpiY, "翻译失败，请稍后再试");
+        }
+    }
+
+    private void ShowFailure(OperationSlot slot, MonitorId monitor, PhysicalRect? box, uint dpiX, uint dpiY, string message)
+    {
+        Commit(slot, () =>
+        {
             _overlayService.HideAll();
             _statusIndicator?.Hide();
-            var errorBox = selectionBox ?? captureRegion;
-            if (errorBox.HasValue && !IsStaleOrCanceled(newSlot))
-            {
-                _popupService.ShowError(mid, errorBox.Value, dpiX, dpiY, "翻译失败，请稍后再试", newSlot.Id);
-            }
+            if (box is { } anchor)
+                _popupService.ShowError(monitor, anchor, dpiX, dpiY, message, slot.Id);
             else
-            {
                 _popupService.HideAll();
-            }
-            SetState(null, AppState.Idle);
-        }
+            SetState(slot, AppState.Idle);
+        });
     }
 
     private async Task<SelectionResult?> TryProbeWordAsync(OperationSlot slot, PhysicalPoint cursor)
@@ -379,7 +351,7 @@ public class WordInteractionCoordinator : IInteractionCoordinator
         if (!_settings.Value.EnableSelectedTextProbe || _selectedTextProbe is null) return null;
         try
         {
-            var result = await _selectedTextProbe.ProbeAsync(cursor, slot.Cts.Token).ConfigureAwait(false);
+            var result = await _selectedTextProbe.ProbeAsync(cursor, slot.Token).ConfigureAwait(false);
             if (result is null) return null;
             var text = SelectedTextProbePolicy.Normalize(result.Text);
             if (!SelectedTextProbePolicy.IsAdoptable(text, SelectedTextProbePolicy.WordModeMaxChars)) return null;
@@ -406,10 +378,13 @@ public class WordInteractionCoordinator : IInteractionCoordinator
     private async Task TranslateAndDisplayWordAsync(OperationSlot slot, SelectionResult sel, MonitorId mid, uint dpiX, uint dpiY, long overlayShownAt, bool skipHold)
     {
         if (IsStaleOrCanceled(slot)) return;
-        SetState(slot, AppState.Translating);
-        _statusIndicator?.Update("正在翻译…");
+        Commit(slot, () =>
+        {
+            SetState(slot, AppState.Translating);
+            _statusIndicator?.Update("正在翻译…");
+        });
         var targetLang = ContainsCjk(sel.Text ?? string.Empty) ? "en" : _settings.Value.TargetLanguage;
-        var trans = await _translationRouter.TranslateWordAsync(sel.Text ?? "", targetLang, slot.Cts.Token).ConfigureAwait(false);
+        var trans = await _translationRouter.TranslateWordAsync(sel.Text ?? "", targetLang, slot.Token).ConfigureAwait(false);
         if (IsStaleOrCanceled(slot)) return;
         if (!skipHold && !trans.FromCache && !trans.FromDictionary)
         {
@@ -421,7 +396,7 @@ public class WordInteractionCoordinator : IInteractionCoordinator
             {
                 try
                 {
-                    await Task.Delay(remaining, slot.Cts.Token).ConfigureAwait(false);
+                    await Task.Delay(remaining, slot.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -430,16 +405,24 @@ public class WordInteractionCoordinator : IInteractionCoordinator
                 if (IsStaleOrCanceled(slot)) return;
             }
         }
-        SetState(slot, AppState.Displaying);
-        _statusIndicator?.Hide();
-        _popupService.Show(sel, trans, mid, sel.Box, dpiX, dpiY);
-        ScheduleSelectionAutoHide(slot);
+        Commit(slot, () =>
+        {
+            SetState(slot, AppState.Displaying);
+            _statusIndicator?.Hide();
+            _popupService.Show(sel, trans, mid, sel.Box, dpiX, dpiY);
+            ScheduleSelectionAutoHide(slot);
+        });
     }
 
     private bool IsStaleOrCanceled(OperationSlot slot)
     {
-        return slot != Volatile.Read(ref _current) || slot.Cts.IsCancellationRequested;
+        return slot != _current || slot.Token.IsCancellationRequested;
     }
+
+    private void Commit(OperationSlot slot, Action action) => _session.Run(() =>
+    {
+        if (!IsStaleOrCanceled(slot)) action();
+    });
 
     private void LogWordSelection(SelectionResult sel, PhysicalPoint cursor, uint dpiX, uint dpiY, int lineCount,
         PhysicalRect? captureRegion = null, string phase = "first")
@@ -565,45 +548,36 @@ public class WordInteractionCoordinator : IInteractionCoordinator
     /// <summary>选定框展示后 SelectionAutoHideMs 自动收起（Popup 保留）；新任务/Esc 会取消。</summary>
     private void ScheduleSelectionAutoHide(OperationSlot slot)
     {
-        _selectionAutoHideCts?.Cancel();
-        _selectionAutoHideCts?.Dispose();
-        var cts = new CancellationTokenSource();
-        _selectionAutoHideCts = cts;
-        // AutoHide 内部只 catch 取消；HideAll 等意外异常由这里观察，避免 UnobservedTaskException
-        _ = AutoHideOverlayAsync(slot, cts.Token).ContinueWith(t =>
+        _ = AutoHideOverlayAsync(slot).ContinueWith(t =>
         {
             try { _logger.LogDebug(t.Exception, "[WordCoord] Auto-hide faulted (non-fatal)"); } catch { }
         }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
     }
 
-    private async Task AutoHideOverlayAsync(OperationSlot slot, CancellationToken token)
+    private async Task AutoHideOverlayAsync(OperationSlot slot)
     {
         try
         {
-            await Task.Delay(SelectionOptions.SelectionAutoHideMs, token).ConfigureAwait(false);
+            await Task.Delay(SelectionOptions.SelectionAutoHideMs, slot.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             return;
         }
-        // 仅当该操作仍是当前任务时才收起，避免误隐藏新任务的选定框
-        if (!IsStaleOrCanceled(slot))
-        {
-            _overlayService.HideAll();
-        }
+        Commit(slot, _overlayService.HideAll);
     }
 
-    public void CancelAll(bool returnIdle)
+    public void CancelAll(bool returnIdle) => _session.Cancel(this, () => ClearWordOperation(returnIdle));
+
+    private void ClearWordOperation(bool returnIdle)
     {
-        var old = Interlocked.Exchange(ref _current, null);
+        var old = _current;
+        _current = null;
         if (old != null)
         {
             old.Cts.Cancel();
             old.Cts.Dispose();
         }
-        _selectionAutoHideCts?.Cancel();
-        _selectionAutoHideCts?.Dispose();
-        _selectionAutoHideCts = null;
         _overlayService.HideAll();
         _statusIndicator?.Hide();
         _popupService.HideAll();
@@ -615,16 +589,9 @@ public class WordInteractionCoordinator : IInteractionCoordinator
 
     private void SetState(OperationSlot? slot, AppState s)
     {
-        lock (_stateLock)
-        {
-            State = s;
-            if (slot != null)
-            {
-                slot.State = s;
-            }
-            if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("State -> {S}", s);
-        }
+        State = s;
+        if (slot != null) slot.State = s;
+        _logger.LogDebug("State -> {S}", s);
     }
 
     public void ShowTranslationPopup(string sourceText, string translatedText)

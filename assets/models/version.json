@@ -36,7 +36,7 @@
     "optional": false,
     "sizeBytes": 74947,
     "url": "https://github.com/HoVDuc/ppocrv5-onnx/releases/download/v1.1.0/PP-OCRv6_medium_rec_onnx.zip",
-    "note": "rec 模型输出 18710 类 = blank(首位) + 18708 字符 + 空格(末位)。字典必须与 rec.onnx 配套：PP-OCRv6 medium rec 不能配 ppocr_keys_v1.txt(6623行)，否则 CTC 解码全错。"
+    "note": "当前识别模型需要 18710 个类别，对应首位 blank、18708 个字典字符和末位空格。"
   },
-  "note": "det/rec/keys 为必需文件，cls.onnx 可选。一键下载模型：在项目根执行 powershell -ExecutionPolicy Bypass -File scripts/download-v6-final.ps1。模型缺失时引擎自动降级为 MockOcrEngine（仅用于开发调试）。"
+  "note": "det/rec/keys 为必需文件，cls.onnx 可选。源码目录可运行 scripts/download-v6-final.ps1 下载并校验模型。"
 }

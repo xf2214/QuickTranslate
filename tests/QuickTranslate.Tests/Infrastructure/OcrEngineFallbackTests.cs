@@ -1,8 +1,13 @@
+using System.Drawing;
+using System.Drawing.Imaging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using NSubstitute;
 using QuickTranslate.Core.Abstractions;
+using QuickTranslate.Core.Capture;
+using QuickTranslate.Core.Geometry;
+using QuickTranslate.Core.Ocr;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Infrastructure;
 using QuickTranslate.Infrastructure.AppData;
@@ -96,7 +101,7 @@ public class OcrEngineFallbackTests
     }
 
     [Fact]
-    public void AddOcrEngines_MissingModels_FallsBackToMock()
+    public async Task AddOcrEngines_MissingModels_ReportsModelLoadFailure()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
         var logDir = Path.Combine(tempDir, "logs");
@@ -111,8 +116,9 @@ public class OcrEngineFallbackTests
 
             var engine = sp.GetRequiredService<IOcrEngine>();
 
-            Assert.Equal("MockOcr", engine.EngineName);
-            Assert.IsType<MockOcrEngine>(engine);
+            using var frame = new ScreenFrame(new Bitmap(320, 200, PixelFormat.Format32bppArgb), new PhysicalRect(0, 0, 320, 200), default);
+            var error = await Assert.ThrowsAsync<OcrException>(() => engine.RecognizeAsync(frame));
+            Assert.Equal(OcrErrorCode.ModelLoadFailed, error.ErrorCode);
         }
         finally
         {

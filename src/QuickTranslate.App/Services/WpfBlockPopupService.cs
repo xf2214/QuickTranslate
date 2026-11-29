@@ -1,4 +1,3 @@
-using System.Windows.Interop;
 using System.Windows.Threading;
 using Microsoft.Extensions.Options;
 using QuickTranslate.App.Windows;
@@ -8,6 +7,7 @@ using QuickTranslate.Core.Options;
 using QuickTranslate.Core.Selection;
 using QuickTranslate.Core.Translation;
 using QuickTranslate.App.Coordination;
+using QuickTranslate.Platform.Win32;
 using QuickTranslate.TextToSpeech;
 
 namespace QuickTranslate.App.Services;
@@ -22,6 +22,7 @@ public class WpfBlockPopupService : IBlockPopupService
     private readonly IOptions<AppSettings> _appSettings;
     private readonly ITextToSpeechService? _textToSpeech;
     private readonly ISelectionOverlayService? _overlayService;
+    private readonly IPointerPressSource? _pointerPressSource;
     private BlockPopupWindow? _window;
     private MonitorId _lastMonitorId = MonitorId.Empty;
     private uint _lastDpiX;
@@ -38,17 +39,25 @@ public class WpfBlockPopupService : IBlockPopupService
     private bool _resizePending;
     private long _lastResizeAppliedTicks; // Environment.TickCount64
 
-    public WpfBlockPopupService(IDpiMapper dpiMapper, IMonitorService monitorService, IOptions<AppSettings> appSettings, ITextToSpeechService? textToSpeech = null, ISelectionOverlayService? overlayService = null)
+    public WpfBlockPopupService(IDpiMapper dpiMapper, IMonitorService monitorService, IOptions<AppSettings> appSettings,
+        ITextToSpeechService? textToSpeech = null, ISelectionOverlayService? overlayService = null,
+        IPointerPressSource? pointerPressSource = null)
     {
         _dpiMapper = dpiMapper;
         _monitorService = monitorService;
         _appSettings = appSettings;
         _textToSpeech = textToSpeech;
         _overlayService = overlayService;
+        _pointerPressSource = pointerPressSource;
     }
 
     /// <summary>弹窗退场即藏选区：关闭按钮/5s 超时/服务收起全经窗口 HideWithFade 触发。</summary>
-    private void OnWindowDismissed(object? sender, EventArgs e) => _overlayService?.HideAll();
+    private void OnWindowDismissed(object? sender, EventArgs e)
+    {
+        StopGrowthTimer();
+        _hasPlacementContext = false;
+        _overlayService?.HideAll();
+    }
 
     private static void RunOnUi(Action a)
     {
@@ -79,6 +88,7 @@ public class WpfBlockPopupService : IBlockPopupService
         {
             // 窗口重建前退订，避免旧窗口泄漏事件持有
             _window.ContentGrew -= OnWindowContentGrew;
+            _window.SourceExpansionChanged -= OnWindowSourceExpansionChanged;
             _window.Dismissed -= OnWindowDismissed;
             StopGrowthTimer();
             _hasPlacementContext = false;
@@ -90,7 +100,9 @@ public class WpfBlockPopupService : IBlockPopupService
         {
             _window = new BlockPopupWindow();
             _window.ContentGrew += OnWindowContentGrew;
+            _window.SourceExpansionChanged += OnWindowSourceExpansionChanged;
             _window.Dismissed += OnWindowDismissed;
+            PopupAutoHide.DismissOnOutsideClick(_window, _pointerPressSource, () => _appSettings.Value.CloseOnOutsideClick);
             _lastMonitorId = monitorId;
             _lastDpiX = dpiX;
             _lastDpiY = dpiY;
@@ -105,133 +117,70 @@ public class WpfBlockPopupService : IBlockPopupService
 
     public void Show(BlockSelectionResult blockSelection, TranslationResult translation, MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY)
     {
-        RunOnUi(() => ShowCore(blockSelection, translation, monitorId, anchorBox, dpiX, dpiY));
-    }
-
-    private void ShowCore(BlockSelectionResult blockSelection, TranslationResult translation, MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY)
-    {
-        EnsureWindow(monitorId, dpiX, dpiY);
-
-        var monitors = _monitorService.EnumerateMonitors();
-        var monitorInfo = monitors.FirstOrDefault(m => m.Id == monitorId)
-                         ?? _monitorService.TryGetPrimary()
-                         ?? new MonitorInfo(monitorId, string.Empty,
-                             PhysicalRect.Fallback1080p,
-                             PhysicalRect.Fallback1080p,
-                             dpiX, dpiY, true);
-
-        var (workWdip, workHdip) = GetWorkAreaDipSize(monitorInfo.WorkArea, dpiX, dpiY);
-        // WHY：按当前显示模式估算尺寸（简洁折叠源文，详细含预览），与弹窗展示保持一致
-        bool detailed = _appSettings.Value?.PopupDisplayStyle != "compact";
-        // 尺寸按原文/译文行数自适应（340~640 宽），替代旧固定 440x480；
-        // 译文用与展示一致的格式化文本估算（去多余空行），避免尺寸与实际内容不符
-        var (estW, estH) = PopupSizeEstimator.EstimateBlockPopupSize(
-            blockSelection.BlockText, TranslationDisplayFormatter.ForBlock(translation.FullTranslation),
-            workWdip, workHdip, detailed);
-
-        var preferredSize = new PhysicalSize(
-            (int)Math.Round(estW * dpiX / 96.0),
-            (int)Math.Round(estH * dpiY / 96.0));
-
-        var physicalRect = PopupPlacement.Place(anchorBox, monitorInfo.WorkArea, preferredSize);
-        var dipRect = _dpiMapper.ToDip(physicalRect, dpiX, dpiY);
-
-        // 记录粘性上下文，供后续流式 AppendChunk 触发的重算使用
-        _lastAnchorBox = anchorBox;
-        _lastWorkArea = monitorInfo.WorkArea;
-        _lastPlacedRect = physicalRect;
-        _hasPlacementContext = true;
-
-        // 物理像素定位：绕开 WPF DIP 换算依赖窗口创建时刻 DPI 认知的时序问题
-        // （高缩放单屏/混合 DPI/运行中改分辨率时 DIP 定位按错误比例缩放）
-        var window = _window!;
-        WindowPhysicalPlacement.SetPhysicalBounds(window, physicalRect, dpiX, dpiY, padDip: 0, topmost: false);
-        // DIP 高度下限特调：物理定位后窗口 DPI 已与目标屏一致，DIP 换算自洽
-        window.Height = Math.Max(dipRect.Height, Math.Min(140, estH));
-
-        _window.ApplyDisplayMode(detailed);
-        _window.ResetContent(blockSelection.BlockText);
-        _window.AppendChunk(translation.FullTranslation ?? "");
-        _window.UpdateHeader(blockSelection.SelectedLines?.Count ?? 0);
-        _window.ApplyTextToSpeech(_textToSpeech, _appSettings.Value.EnableTextToSpeech, _appSettings.Value.TargetLanguage);
-        // 非流式路径：一次呈现即完成，移除光标/翻转 meta 为完成态
-        _window.MarkStreamCompleted();
-
-        if (!_window.IsVisible)
-        {
-            IntPtr hwnd = new WindowInteropHelper(_window).Handle;
-            if (hwnd == IntPtr.Zero)
-            {
-                hwnd = new WindowInteropHelper(_window).EnsureHandle();
-            }
-            _window.Show();
-            WindowPhysicalPlacement.SetPhysicalBounds(_window, physicalRect, dpiX, dpiY, padDip: 0, topmost: false);
-        }
-        else
-        {
-            _window.ReplayEntry();
-            _window.Activate();
-        }
+        RunOnUi(() => ShowCore(monitorId, anchorBox, dpiX, dpiY,
+            blockSelection.BlockText, blockSelection.SelectedLines?.Count ?? 0,
+            completedTranslation: translation.FullTranslation ?? string.Empty));
     }
 
     public void ShowStreamingStart(BlockSelectionResult blockSelection, MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY)
     {
-        RunOnUi(() => ShowStreamingStartCore(blockSelection, monitorId, anchorBox, dpiX, dpiY));
+        RunOnUi(() => ShowCore(monitorId, anchorBox, dpiX, dpiY,
+            blockSelection.BlockText, blockSelection.SelectedLines?.Count ?? 0));
     }
 
-    private void ShowStreamingStartCore(BlockSelectionResult blockSelection, MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY)
+    public void ShowError(MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY, string shortMessage, Guid operationId)
     {
+        RunOnUi(() => ShowCore(monitorId, anchorBox, dpiX, dpiY, null, 0, error: shortMessage));
+    }
+
+    private void ShowCore(MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY,
+        string? sourceText, int sourceLineCount, string? completedTranslation = null, string? error = null)
+    {
+        StopGrowthTimer();
+        _hasPlacementContext = false;
+        _lastResizeAppliedTicks = 0;
         EnsureWindow(monitorId, dpiX, dpiY);
 
-        var monitors = _monitorService.EnumerateMonitors();
-        var monitorInfo = monitors.FirstOrDefault(m => m.Id == monitorId)
+        var monitorInfo = _monitorService.EnumerateMonitors().FirstOrDefault(m => m.Id == monitorId)
                          ?? _monitorService.TryGetPrimary()
-                         ?? new MonitorInfo(monitorId, string.Empty,
-                             PhysicalRect.Fallback1080p,
-                             PhysicalRect.Fallback1080p,
-                             dpiX, dpiY, true);
+                         ?? new MonitorInfo(monitorId, string.Empty, PhysicalRect.Fallback1080p,
+                             PhysicalRect.Fallback1080p, dpiX, dpiY, true);
 
-        var (workWdip, workHdip) = GetWorkAreaDipSize(monitorInfo.WorkArea, dpiX, dpiY);
-        bool detailed = _appSettings.Value?.PopupDisplayStyle != "compact";
+        var window = _window!;
+        var settings = _appSettings.Value;
+        bool detailed = !string.Equals(settings.PopupDisplayStyle, "compact", StringComparison.OrdinalIgnoreCase);
+        window.ApplyDisplayMode(detailed);
+        window.ResetContent(sourceText);
+        window.UpdateHeader(sourceLineCount);
+        window.ApplyTextToSpeech(_textToSpeech, error is null && settings.EnableTextToSpeech, settings.TargetLanguage);
+        if (error is not null)
+        {
+            window.ShowError(error);
+        }
+        else if (completedTranslation is not null)
+        {
+            window.AppendChunk(completedTranslation, followScroll: false);
+            window.MarkStreamCompleted();
+        }
+
+        var (workWidth, workHeight) = GetWorkAreaDipSize(monitorInfo.WorkArea, dpiX, dpiY);
         var (estW, estH) = PopupSizeEstimator.EstimateBlockPopupSize(
-            blockSelection.BlockText, "",
-            workWdip, workHdip, detailed);
-
-        var preferredSize = new PhysicalSize(
+            sourceText, window.DisplayText, workWidth, workHeight, detailed);
+        var preferred = new PhysicalSize(
             (int)Math.Round(estW * dpiX / 96.0),
             (int)Math.Round(estH * dpiY / 96.0));
-
-        var physicalRect = PopupPlacement.Place(anchorBox, monitorInfo.WorkArea, preferredSize);
-        var dipRect = _dpiMapper.ToDip(physicalRect, dpiX, dpiY);
+        var physicalRect = PopupPlacement.Place(anchorBox, monitorInfo.WorkArea, preferred);
 
         _lastAnchorBox = anchorBox;
         _lastWorkArea = monitorInfo.WorkArea;
         _lastPlacedRect = physicalRect;
         _hasPlacementContext = true;
 
-        var window = _window!;
-        WindowPhysicalPlacement.SetPhysicalBounds(window, physicalRect, dpiX, dpiY, padDip: 0, topmost: false);
-        window.Height = Math.Max(dipRect.Height, Math.Min(140, estH));
-
-        _window.ApplyDisplayMode(detailed);
-        _window.ResetContent(blockSelection.BlockText);
-        _window.UpdateHeader(blockSelection.SelectedLines?.Count ?? 0);
-        _window.ApplyTextToSpeech(_textToSpeech, _appSettings.Value.EnableTextToSpeech, _appSettings.Value.TargetLanguage);
-
-        if (!_window.IsVisible)
+        bool wasVisible = window.IsVisible;
+        WindowPhysicalPlacement.SetPhysicalBounds(window, physicalRect, dpiX, dpiY, topmost: false, showIfHidden: true);
+        if (wasVisible)
         {
-            IntPtr hwnd = new WindowInteropHelper(_window).Handle;
-            if (hwnd == IntPtr.Zero)
-            {
-                hwnd = new WindowInteropHelper(_window).EnsureHandle();
-            }
-            _window.Show();
-            WindowPhysicalPlacement.SetPhysicalBounds(_window, physicalRect, dpiX, dpiY, padDip: 0, topmost: false);
-        }
-        else
-        {
-            _window.ReplayEntry();
-            _window.Activate();
+            window.ReplayEntry();
         }
     }
 
@@ -240,67 +189,6 @@ public class WpfBlockPopupService : IBlockPopupService
         RunOnUi(() => _window?.AppendChunk(delta));
     }
 
-    public void ShowError(MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY, string shortMessage, Guid operationId)
-    {
-        RunOnUi(() => ShowErrorCore(monitorId, anchorBox, dpiX, dpiY, shortMessage, operationId));
-    }
-
-    private void ShowErrorCore(MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY, string shortMessage, Guid operationId)
-    {
-        EnsureWindow(monitorId, dpiX, dpiY);
-
-        var monitors = _monitorService.EnumerateMonitors();
-        var monitorInfo = monitors.FirstOrDefault(m => m.Id == monitorId)
-                         ?? _monitorService.TryGetPrimary()
-                         ?? new MonitorInfo(monitorId, string.Empty,
-                             PhysicalRect.Fallback1080p,
-                             PhysicalRect.Fallback1080p,
-                             dpiX, dpiY, true);
-
-        var (workWdip, workHdip) = GetWorkAreaDipSize(monitorInfo.WorkArea, dpiX, dpiY);
-        bool detailed = _appSettings.Value?.PopupDisplayStyle != "compact";
-        // 错误消息渲染在译文区（ResetContent(null) + ShowError 写 TranslationText），故 source 为 null
-        var (errW, errH) = PopupSizeEstimator.EstimateBlockPopupSize(
-            null, shortMessage,
-            workWdip, workHdip, detailed);
-        var preferredSize = new PhysicalSize(
-            (int)Math.Round(errW * dpiX / 96.0),
-            (int)Math.Round(errH * dpiY / 96.0));
-
-        var physicalRect = PopupPlacement.Place(anchorBox, monitorInfo.WorkArea, preferredSize);
-        var dipRect = _dpiMapper.ToDip(physicalRect, dpiX, dpiY);
-
-        _lastAnchorBox = anchorBox;
-        _lastWorkArea = monitorInfo.WorkArea;
-        _lastPlacedRect = physicalRect;
-        _hasPlacementContext = true;
-
-        // 物理像素定位：与 ShowCore 同一策略，绕开 DIP 换算的 DPI 认知时序问题
-        var window = _window!;
-        WindowPhysicalPlacement.SetPhysicalBounds(window, physicalRect, dpiX, dpiY, padDip: 0, topmost: false);
-        window.Height = Math.Max(dipRect.Height, Math.Min(120, errH));
-
-        _window.ApplyDisplayMode(detailed);
-        _window.ResetContent(null);
-        _window.ShowError(shortMessage);
-        _window.ApplyTextToSpeech(null, false, null);
-
-        if (!_window.IsVisible)
-        {
-            IntPtr hwnd = new WindowInteropHelper(_window).Handle;
-            if (hwnd == IntPtr.Zero)
-            {
-                hwnd = new WindowInteropHelper(_window).EnsureHandle();
-            }
-            _window.Show();
-            WindowPhysicalPlacement.SetPhysicalBounds(_window, physicalRect, dpiX, dpiY, padDip: 0, topmost: false);
-        }
-        else
-        {
-            _window.ReplayEntry();
-            _window.Activate();
-        }
-    }
 
     public void MarkStreamCompleted()
     {
@@ -314,20 +202,9 @@ public class WpfBlockPopupService : IBlockPopupService
 
     private void HideAllCore()
     {
-        if (_window != null)
-        {
-            _window.ContentGrew -= OnWindowContentGrew;
-            _window.Dismissed -= OnWindowDismissed;
-            StopGrowthTimer();
-            _hasPlacementContext = false;
-            // 淡出退场：动画完成后由 PopupTransition 内部执行 Hide()；
-            // 此处先释放引用，下次 Show 将新建窗口，旧窗口随动画结束被 GC
-            _window.HideWithFade();
-            _window = null;
-            _lastMonitorId = MonitorId.Empty;
-            _lastDpiX = 0;
-            _lastDpiY = 0;
-        }
+        StopGrowthTimer();
+        _hasPlacementContext = false;
+        _window?.HideWithFade();
     }
 
     // ===== 流式粘性重算 =====
@@ -340,18 +217,30 @@ public class WpfBlockPopupService : IBlockPopupService
         PhysicalRect anchorBox, PhysicalRect monitorWorkArea,
         string? sourceText, string? fullTranslationDisplayText,
         double workAreaWidthDip, double workAreaHeightDip,
-        uint dpiX, uint dpiY, PhysicalRect lastPlacedRect, bool detailed = true, bool sourceExpanded = false)
+        uint dpiX, uint dpiY, PhysicalRect lastPlacedRect, bool detailed = true, bool sourceExpanded = false,
+        bool allowHeightShrink = false)
     {
         var (estW, estH) = PopupSizeEstimator.EstimateBlockPopupSize(
             sourceText, fullTranslationDisplayText,
             workAreaWidthDip, workAreaHeightDip, detailed, sourceExpanded);
 
-        var preferred = new PhysicalSize(
-            (int)Math.Round(estW * dpiX / 96.0),
-            (int)Math.Round(estH * dpiY / 96.0));
+        var preferredWidth = Math.Max(lastPlacedRect.Width, (int)Math.Round(estW * dpiX / 96.0));
+        var preferredHeight = (int)Math.Round(estH * dpiY / 96.0);
+        if (!allowHeightShrink)
+        {
+            preferredHeight = Math.Max(lastPlacedRect.Height, preferredHeight);
+        }
 
+        var preferred = new PhysicalSize(preferredWidth, preferredHeight);
         return PopupPlacement.PlaceSticky(anchorBox, monitorWorkArea, preferred, lastPlacedRect);
     }
+
+    private void OnWindowSourceExpansionChanged(object? sender, EventArgs e)
+    {
+        StopGrowthTimer();
+        ApplyGrowthResize(allowHeightShrink: true);
+    }
+
 
     private void OnWindowContentGrew(object? sender, EventArgs e)
     {
@@ -401,27 +290,23 @@ public class WpfBlockPopupService : IBlockPopupService
         _resizePending = false;
     }
 
-    private void ApplyGrowthResize()
+    private void ApplyGrowthResize(bool allowHeightShrink = false)
     {
         if (_window == null || !_hasPlacementContext) return;
 
         var (workWdip, workHdip) = GetWorkAreaDipSize(_lastWorkArea, _lastDpiX, _lastDpiY);
-        // 取当前窗口累积的完整译文（展示用格式化文本），与 ShowCore 保持一致的估算口径
-        string displayText = TranslationDisplayFormatter.ForBlock(_window.FullText);
-        string? srcText = _window.CurrentSourceText;
-
-        bool detailed = _appSettings.Value?.PopupDisplayStyle != "compact";
         var newRect = ComputeStickyResize(
             _lastAnchorBox, _lastWorkArea,
-            srcText, displayText,
+            _window.CurrentSourceText, _window.DisplayText,
             workWdip, workHdip,
-            _lastDpiX, _lastDpiY, _lastPlacedRect, detailed, _window.IsSourceExpanded);
+            _lastDpiX, _lastDpiY, _lastPlacedRect, _window.IsDetailed, _window.IsSourceExpanded,
+            allowHeightShrink);
 
-        // 单调护栏：流式只增不减，宽高都 ≤ 上次（1px 容差）则跳过，防止内容抖动时来回收缩
-        if (newRect.Width <= _lastPlacedRect.Width + 1 && newRect.Height <= _lastPlacedRect.Height + 1)
+        if (newRect == _lastPlacedRect)
         {
             return;
         }
+
 
         var dipRect = _dpiMapper.ToDip(newRect, _lastDpiX, _lastDpiY);
 

@@ -18,12 +18,14 @@ public class BlockInteractionCoordinator : IDisposable
     {
         public Guid Id { get; }
         public CancellationTokenSource Cts { get; }
+        public CancellationToken Token { get; }
         public AppState State { get; set; }
 
         public OperationSlot(Guid id, CancellationTokenSource cts, AppState state)
         {
             Id = id;
             Cts = cts;
+            Token = cts.Token;
             State = state;
         }
     }
@@ -40,13 +42,13 @@ public class BlockInteractionCoordinator : IDisposable
     private readonly IEscHook _escHook;
     private readonly ISelectedTextProbe? _selectedTextProbe;
     private readonly IHotkeyBroker? _hotkeyBroker;
+    private readonly InteractionSession _session;
 
     private volatile OperationSlot? _current;
-    private readonly object _stateLock = new();
     private bool _disposed;
     private bool _started;
 
-    // Dragging state machine (Task2+Task3/4: hold 400ms enters dragging, 16ms poll cursor Y to expand UnionBox)
+    // Drag state for automatic line selection and explicit rectangles.
     private DispatcherTimer? _dragTimer;
     private PhysicalPoint _anchorPoint;
     private OcrLayoutResult? _dragOcr;
@@ -56,12 +58,15 @@ public class BlockInteractionCoordinator : IDisposable
     private uint _dragDpiX = 96;
     private uint _dragDpiY = 96;
     private bool _isDragging;
+    private bool _isRectangleDrag;
+    private int? _pendingLineDragReleaseY;
+    private MonitorInfo? _rectangleAnchorMonitor;
+    private (PhysicalRect Box, MonitorId Monitor, uint DpiX, uint DpiY)? _rectanglePreview;
     private BlockSelectionResult? _dragBlock;
     private long _dragOverlayShownAt;
     private readonly object _dragLock = new();
     private PhysicalRect _dragCaptureRegion;
     private bool _hasExpandedCapture;
-    private ScreenFrame? _dragFrame;
     private int _lastDragY = int.MinValue;
     private bool _pendingUpdate;
 
@@ -73,10 +78,10 @@ public class BlockInteractionCoordinator : IDisposable
 
     // 翻译前让区域选定框至少可见的时长（毫秒）：瞬时翻译时避免框一闪而过
     private const int SelectionHoldMs = 250;
+    private const int RectanglePreviewThreshold = 5;
+    private const int RectangleMinimumSize = 15;
 
     // 区域选定框自动消失时长见 SelectionOptions.SelectionAutoHideMs（与 Word 模式共用，测试可反射调小）。
-
-    private CancellationTokenSource? _selectionAutoHideCts;
 
     public AppState State { get; private set; } = AppState.Idle;
 
@@ -94,7 +99,8 @@ public class BlockInteractionCoordinator : IDisposable
         IEscHook escHook,
         IStatusIndicatorService? statusIndicator = null,
         ISelectedTextProbe? selectedTextProbe = null,
-        IHotkeyBroker? hotkeyBroker = null)
+        IHotkeyBroker? hotkeyBroker = null,
+        InteractionSession? session = null)
     {
         _cursorService = cursorService;
         _monitorService = monitorService;
@@ -106,6 +112,7 @@ public class BlockInteractionCoordinator : IDisposable
         _settings = settings;
         _logger = logger;
         _escHook = escHook;
+        _session = session ?? new InteractionSession();
 
         _selectedTextProbe = selectedTextProbe;
         _hotkeyBroker = hotkeyBroker;
@@ -118,7 +125,6 @@ public class BlockInteractionCoordinator : IDisposable
 
     private void OnEscPressed(object? sender, EventArgs e)
     {
-        StopDragging();
         TryCancelAndClear(returnIdle: true);
     }
 
@@ -371,13 +377,24 @@ public class BlockInteractionCoordinator : IDisposable
         }
         else if (e.Phase == HotkeyHoldPhase.End)
         {
-            HandleHoldEnd();
+            _session.Run(() => HandleHoldEnd(e.ReleasePoint));
         }
     }
 
     private void HandleHoldStart()
     {
         if (_disposed) return;
+        var slot = new OperationSlot(Guid.NewGuid(), new CancellationTokenSource(), AppState.Capturing);
+        _session.Begin(this, () => ClearBlockOperation(returnIdle: true), () =>
+        {
+            _current = slot;
+            SetState(slot, AppState.Capturing);
+            StartDrag(slot);
+        });
+    }
+
+    private void StartDrag(OperationSlot slot)
+    {
         var anchor = _cursorService.GetPhysicalCursorPos(out var monitorId);
         var monitorInfo = _monitorService.TryGetMonitorFromPoint(anchor) ?? _monitorService.TryGetPrimary();
         if (monitorInfo != null)
@@ -398,17 +415,21 @@ public class BlockInteractionCoordinator : IDisposable
             _anchorPoint = anchor;
             _hasExpandedCapture = false;
             // 每次重新开始长按拖拽必须重置，绝不复用过往遗留的旧选区和旧OCR，彻底消除“选区在其他地方跳出来”的缺陷！
-            _lastExpandedUnion = _settings.Value.EnableDragSelection
+            _isRectangleDrag = _settings.Value.EnableDragSelection;
+            _lastExpandedUnion = _isRectangleDrag
                 ? new PhysicalRect(anchor.X, anchor.Y, 0, 0)
                 : new PhysicalRect(anchor.X - 20, anchor.Y - 10, 40, 20);
             _dragOcr = null;
             _dragBlock = null;
+            _pendingLineDragReleaseY = null;
             InvalidateDragSortedCache();
             _isDragging = true;
         }
 
-        if (_settings.Value.EnableDragSelection)
+        if (_isRectangleDrag)
         {
+            _rectangleAnchorMonitor = monitorInfo?.Bounds.Contains(anchor) == true ? monitorInfo : null;
+            _rectanglePreview = null;
             StartDragTimer();
             if (_logger.IsEnabled(LogLevel.Debug))
                 _logger.LogDebug("Block drag selection started at {Anchor}", anchor);
@@ -424,91 +445,92 @@ public class BlockInteractionCoordinator : IDisposable
         // 立即展示状态指示器，明确告知用户正在后台识别，防止按下后出框无反应被当成卡死
         _statusIndicator?.Show(_dragMonitorId, initialUnion, _dragDpiX, _dragDpiY, "正在识别…");
 
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await RunBlockPipelineForDragAsync(anchor, _dragMonitorId, _dragDpiX, _dragDpiY).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _statusIndicator?.Hide();
-                _logger.LogDebug(ex, "Drag OCR pipeline failed (non-fatal, preview stays small)");
-            }
-        });
+        var mid = _dragMonitorId;
+        var dpiX = _dragDpiX;
+        var dpiY = _dragDpiY;
+        _ = Task.Run(() => RunBlockPipelineForDragAsync(slot, anchor, mid, dpiX, dpiY));
 
         StartDragTimer();
         if (_logger.IsEnabled(LogLevel.Debug))
             _logger.LogDebug("Block hold started at {Anchor}, dragging preview", anchor);
     }
 
-    private async Task RunBlockPipelineForDragAsync(PhysicalPoint anchor, MonitorId mid, uint dpiX, uint dpiY)
+    private async Task RunBlockPipelineForDragAsync(OperationSlot slot, PhysicalPoint anchor, MonitorId mid, uint dpiX, uint dpiY)
     {
-        if (_disposed || !_isDragging) return;
-        var slot = _current;
-        if (slot == null)
-        {
-            slot = new OperationSlot(Guid.NewGuid(), new CancellationTokenSource(), AppState.Capturing);
-            var old = Interlocked.Exchange(ref _current, slot);
-            old?.Cts.Cancel();
-            old?.Cts.Dispose();
-            SetState(slot, AppState.Capturing);
-        }
+        if (IsStaleOrCanceled(slot)) return;
         try
         {
             // 拖拽模式优化：长按拖选只需单轮单帧 OCR 获取行列表，绝不跑多轮重试管线（避免 2~3 秒等待与假死）
             PhysicalSize size = new(DpiScale.Px(1200, dpiX), DpiScale.Px(720, dpiY));
-            using var frame = await _retryCoordinator.Capture.CaptureAroundAsync(anchor, size, slot.Cts.Token).ConfigureAwait(false);
-            if (IsStaleOrCanceled(slot) || !_isDragging) return;
-
-            var band = MakeBand(anchor, DpiScale.Px(300, dpiY));
-            var ocr = await _retryCoordinator.Ocr.RecognizeAsync(frame, band, slot.Cts.Token).ConfigureAwait(false);
-            if (IsStaleOrCanceled(slot) || !_isDragging) return;
-
-            lock (_dragLock)
+            PhysicalRect frameRegion;
+            OcrLayoutResult ocr;
+            using (var frame = await _retryCoordinator.Capture.CaptureAroundAsync(anchor, size, slot.Token).ConfigureAwait(false))
             {
+                if (IsStaleOrCanceled(slot)) return;
+                frameRegion = frame.Region;
+                var band = MakeBand(anchor, DpiScale.Px(300, dpiY));
+                ocr = await _retryCoordinator.Ocr.RecognizeAsync(frame, band, slot.Token).ConfigureAwait(false);
+            }
+
+            Commit(slot, () =>
+            {
+                if (!_isDragging && !_pendingLineDragReleaseY.HasValue) return;
                 _dragOcr = ocr;
-                _dragCaptureRegion = ocr.CaptureRegion.IsEmpty ? frame.Region : ocr.CaptureRegion;
+                _dragCaptureRegion = ocr.CaptureRegion.IsEmpty ? frameRegion : ocr.CaptureRegion;
                 _hasExpandedCapture = false;
-            }
 
-            // OCR 就绪立即吸附到当前鼠标位置（即使用户在 OCR 期间已拖动，也立即按当前位置扩展）
-            var curPos = _cursorService.GetPhysicalCursorPos(out _);
-            var initialDrag = SelectDraggedLines(ocr.Lines, anchor, curPos.Y);
-            if (initialDrag.Count > 0)
-            {
-                var union = UnionRect(initialDrag);
-                lock (_dragLock) { _lastExpandedUnion = union; }
-                _overlayService.Update(union, mid, dpiX, dpiY);
-            }
-            else
-            {
-                TryAutoExpandToAnchorLine(ocr, anchor);
-            }
-            if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Drag pipeline OCR done: lines={LC} dragLines={BL} union={Box} capture={CR} currentUnion={Small}",
-                    ocr.Lines.Count, initialDrag.Count, UnionRect(initialDrag), ocr.CaptureRegion, _lastExpandedUnion);
-            if (_logger.IsEnabled(LogLevel.Debug))
-            {
-                foreach (var line in ocr.Lines)
-                    _logger.LogDebug("  DragOcrLine: ({X},{Y},{W}x{H}) Text={Text}", line.Box.X, line.Box.Y, line.Box.Width, line.Box.Height, TruncateForLog(line.Text, 40));
-            }
-            // 已自动展到锚点行（仍虚线预览）；整块仍不直接切，拖动后按行扩展
-            _dragOverlayShownAt = Environment.TickCount64;
-            if (_isDragging)
-            {
+                if (_pendingLineDragReleaseY is int releaseY)
+                {
+                    _pendingLineDragReleaseY = null;
+                    CompleteLineDrag(slot, releaseY);
+                    return;
+                }
+
+                var curPos = _cursorService.GetPhysicalCursorPos(out _);
+                var initialDrag = SelectDraggedLines(ocr.Lines, anchor, curPos.Y);
+                if (initialDrag.Count > 0)
+                {
+                    _lastExpandedUnion = UnionRect(initialDrag);
+                    _overlayService.Update(_lastExpandedUnion, mid, dpiX, dpiY);
+                }
+                else
+                {
+                    TryAutoExpandToAnchorLine(ocr, anchor);
+                }
+                _dragOverlayShownAt = Environment.TickCount64;
                 _statusIndicator?.Hide();
-            }
+            });
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Drag pipeline OCR done: lines={LineCount}", ocr.Lines.Count);
         }
         catch (OperationCanceledException)
         {
-            _statusIndicator?.Hide();
+            CancelLineDragRecognition(slot);
+        }
+        catch (OcrException ex) when (ex.ErrorCode == OcrErrorCode.Cancelled)
+        {
+            CancelLineDragRecognition(slot);
         }
         catch (Exception ex)
         {
-            _statusIndicator?.Hide();
-            _logger.LogDebug(ex, "Drag pipeline failed");
+            _logger.LogWarning(ex, "Drag recognition failed");
+            Commit(slot, () =>
+            {
+                if (!_isDragging && !_pendingLineDragReleaseY.HasValue) return;
+                StopDragging();
+                ShowFailure(slot, mid, _lastExpandedUnion, dpiX, dpiY,
+                    ex is OcrException ocr ? OcrFailureMessage.ForCode(ocr.ErrorCode) : "截图或识别失败，请重试");
+            });
         }
+    }
+
+    private void CancelLineDragRecognition(OperationSlot slot)
+    {
+        Commit(slot, () =>
+        {
+            if (_isDragging || _pendingLineDragReleaseY.HasValue)
+                TryCancelAndClear(returnIdle: true);
+        });
     }
 
     /// <summary>
@@ -537,34 +559,49 @@ public class BlockInteractionCoordinator : IDisposable
         }
     }
 
-    private void HandleHoldEnd()
+    private void HandleHoldEnd(PhysicalPoint? releasePoint = null)
     {
-        if (!_isDragging) return;
+        var slot = _current;
+        if (slot is null || IsStaleOrCanceled(slot) || !_isDragging) return;
         StopDragTimer();
 
-        if (_settings.Value.EnableDragSelection)
+        if (_isRectangleDrag)
         {
-            HandleDragSelectionEnd();
+            HandleDragSelectionEnd(slot);
             return;
         }
 
-        PhysicalRect finalUnion;
-        BlockSelectionResult? blockToTranslate;
-        var releasePoint = _cursorService.GetPhysicalCursorPos(out _);
+        int releaseY = (releasePoint ?? _cursorService.GetPhysicalCursorPos()).Y;
         lock (_dragLock)
         {
             _isDragging = false;
+            if (_dragOcr == null)
+            {
+                // Keep the same operation alive so that its initial OCR can finish the released selection.
+                _pendingLineDragReleaseY = releaseY;
+                return;
+            }
+        }
+        CompleteLineDrag(slot, releaseY);
+    }
+
+    private void CompleteLineDrag(OperationSlot slot, int releaseY)
+    {
+        PhysicalRect finalUnion;
+        BlockSelectionResult? blockToTranslate;
+        lock (_dragLock)
+        {
             if (_dragOcr != null && _dragOcr.Lines.Count > 0)
             {
                 // Do not rely on the most recent 32ms timer tick when the user releases.
-                var selected = SelectDraggedLines(_dragOcr.Lines, _anchorPoint, releasePoint.Y);
+                var selected = SelectDraggedLines(_dragOcr.Lines, _anchorPoint, releaseY);
                 if (selected.Count > 0)
                 {
                     finalUnion = UnionRect(selected);
                     _lastExpandedUnion = finalUnion;
                     var text = string.Join("\n", selected.Select(line => line.Text));
                     blockToTranslate = new BlockSelectionResult(text, finalUnion, selected,
-                        SelectionKind.Block, _current?.Id ?? Guid.NewGuid(), NoBlockFound: false);
+                        SelectionKind.Block, slot.Id, NoBlockFound: false);
                 }
                 else
                 {
@@ -581,103 +618,88 @@ public class BlockInteractionCoordinator : IDisposable
 
         if (blockToTranslate == null || string.IsNullOrWhiteSpace(blockToTranslate.BlockText))
         {
-            // Fallback to current slot's block if available, or just hide
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            SetState(null, AppState.Idle);
+            TryCancelAndClear(returnIdle: true);
             return;
         }
 
         // Switch to solid scan + translation
         _overlayService.Show(finalUnion, _dragMonitorId, _dragDpiX, _dragDpiY, preview: false);
         _statusIndicator?.Show(_dragMonitorId, finalUnion, _dragDpiX, _dragDpiY, "正在翻译…");
-        var currentSlot = _current;
-        if (currentSlot == null)
-        {
-            currentSlot = new OperationSlot(Guid.NewGuid(), new CancellationTokenSource(), AppState.OverlayVisible);
-            var old = Interlocked.Exchange(ref _current, currentSlot);
-            old?.Cts.Cancel();
-            old?.Cts.Dispose();
-        }
-        SetState(currentSlot, AppState.OverlayVisible);
-        _ = TranslateAndDisplayBlockAsync(currentSlot, blockToTranslate, _dragMonitorId, _dragDpiX, _dragDpiY, _dragOverlayShownAt, skipHold: false);
+        SetState(slot, AppState.OverlayVisible);
+        _ = TranslateAndDisplayBlockAsync(slot, blockToTranslate, _dragMonitorId, _dragDpiX, _dragDpiY, _dragOverlayShownAt, skipHold: false);
         _logger.LogDebug("Block hold ended, final union {Box}, translating", finalUnion);
     }
 
-    private void HandleDragSelectionEnd()
+    private void HandleDragSelectionEnd(OperationSlot currentSlot)
     {
-        PhysicalRect finalRect;
-        var releasePoint = _cursorService.GetPhysicalCursorPos(out var mid);
-        var anchorMon = _monitorService.TryGetMonitorFromPoint(_anchorPoint)
-                       ?? _monitorService.TryGetMonitorFromPoint(releasePoint);
-        if (anchorMon != null)
+        var releasePoint = _cursorService.GetPhysicalCursorPos();
+        var anchorMon = FindRectangleAnchorMonitor();
+        if (anchorMon == null)
         {
-            // 将释放坐标严格限制在起始显示器工作边界内，杜绝跨屏幕导致坐标越界或空洞矩形
-            releasePoint = new PhysicalPoint(
-                Math.Clamp(releasePoint.X, anchorMon.Bounds.Left, anchorMon.Bounds.Right - 1),
-                Math.Clamp(releasePoint.Y, anchorMon.Bounds.Top, anchorMon.Bounds.Bottom - 1));
-            _dragMonitorId = anchorMon.Id;
-            _dragDpiX = anchorMon.DpiX;
-            _dragDpiY = anchorMon.DpiY;
+            TryCancelAndClear(returnIdle: true);
+            return;
         }
 
+        var finalRect = RectangleFromPoints(_anchorPoint, ClampToMonitor(releasePoint, anchorMon.Bounds));
         lock (_dragLock)
         {
             _isDragging = false;
-            int minX = Math.Min(_anchorPoint.X, releasePoint.X);
-            int minY = Math.Min(_anchorPoint.Y, releasePoint.Y);
-            int w = Math.Abs(releasePoint.X - _anchorPoint.X);
-            int h = Math.Abs(releasePoint.Y - _anchorPoint.Y);
-            finalRect = new PhysicalRect(minX, minY, w, h);
             _lastExpandedUnion = finalRect;
         }
 
         // 阈值判定：短按未拖拽或位移 < 15px 时忽略且不识别
-        if (finalRect.Width < 15 || finalRect.Height < 15)
+        if (finalRect.Width < RectangleMinimumSize || finalRect.Height < RectangleMinimumSize)
         {
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            SetState(null, AppState.Idle);
+            TryCancelAndClear(returnIdle: true);
             _logger.LogDebug("Drag selection ignored because size is smaller than 15px ({Box})", finalRect);
             return;
         }
 
         // 选区有效：切到实线扫描 + 状态指示器
-        _overlayService.Show(finalRect, _dragMonitorId, _dragDpiX, _dragDpiY, preview: false);
-        _statusIndicator?.Show(_dragMonitorId, finalRect, _dragDpiX, _dragDpiY, "正在识别…");
-
-        var currentSlot = new OperationSlot(Guid.NewGuid(), new CancellationTokenSource(), AppState.Capturing);
-        var old = Interlocked.Exchange(ref _current, currentSlot);
-        old?.Cts.Cancel();
-        old?.Cts.Dispose();
+        var mid = anchorMon.Id;
+        var dpiX = anchorMon.DpiX;
+        var dpiY = anchorMon.DpiY;
+        if (_rectanglePreview is { } preview && preview.Monitor != mid)
+            _overlayService.Hide(preview.Monitor);
+        _overlayService.Show(finalRect, mid, dpiX, dpiY, preview: false);
+        long shownAt = Environment.TickCount64;
+        _statusIndicator?.Show(mid, finalRect, dpiX, dpiY, "正在识别…");
         SetState(currentSlot, AppState.Capturing);
 
         _ = Task.Run(async () =>
         {
             try
             {
-                using var frame = await _retryCoordinator.Capture.CaptureRectAsync(finalRect, _dragMonitorId, currentSlot.Cts.Token).ConfigureAwait(false);
-                if (IsStaleOrCanceled(currentSlot)) return;
-
-                SetState(currentSlot, AppState.Ocr);
-                var ocrResult = await _retryCoordinator.Ocr.RecognizeAsync(frame, currentSlot.Cts.Token).ConfigureAwait(false);
-                if (IsStaleOrCanceled(currentSlot)) return;
-
-                if (ocrResult.Lines.Count == 0 || string.IsNullOrWhiteSpace(string.Join("", ocrResult.Lines.Select(l => l.Text))))
+                OcrLayoutResult ocrResult;
+                using (var frame = await _retryCoordinator.Capture.CaptureRectAsync(finalRect, mid, currentSlot.Token).ConfigureAwait(false))
                 {
-                    _overlayService.HideAll();
-                    _statusIndicator?.Show(_dragMonitorId, finalRect, _dragDpiX, _dragDpiY, "未检测到文本");
-                    await Task.Delay(1500, CancellationToken.None).ConfigureAwait(false);
-                    if (!IsStaleOrCanceled(currentSlot))
+                    if (IsStaleOrCanceled(currentSlot)) return;
+                    if (frame.Region != finalRect)
                     {
-                        _statusIndicator?.Hide();
-                        SetState(null, AppState.Idle);
+                        _logger.LogWarning("Rectangle capture moved after release: Requested={Requested}, Captured={Captured}", finalRect, frame.Region);
+                        ShowFailure(currentSlot, mid, finalRect, dpiX, dpiY, "显示区域已变化，请重新框选");
+                        return;
                     }
+
+                    Commit(currentSlot, () => SetState(currentSlot, AppState.Ocr));
+                    ocrResult = await _retryCoordinator.Ocr.RecognizeSelectionAsync(frame, currentSlot.Token).ConfigureAwait(false);
+                }
+                if (IsStaleOrCanceled(currentSlot)) return;
+
+                var sortedLines = ocrResult.Lines.OrderBy(l => l.Box.Top).ToList();
+                var text = string.Join("\n", sortedLines.Select(l => l.Text.Trim()).Where(t => t.Length != 0));
+                if (text.Length == 0)
+                {
+                    Commit(currentSlot, () =>
+                    {
+                        _overlayService.HideAll();
+                        _statusIndicator?.Show(mid, finalRect, dpiX, dpiY, "未检测到文本");
+                    });
+                    await Task.Delay(1500, currentSlot.Token).ConfigureAwait(false);
+                    Commit(currentSlot, () => TryCancelAndClear(returnIdle: true));
                     return;
                 }
 
-                var sortedLines = ocrResult.Lines.OrderBy(l => l.Box.Top).ToList();
-                var text = string.Join("\n", sortedLines.Select(l => l.Text.Trim()).Where(t => !string.IsNullOrEmpty(t)));
                 var block = new BlockSelectionResult(
                     text,
                     finalRect,
@@ -686,29 +708,78 @@ public class BlockInteractionCoordinator : IDisposable
                     currentSlot.Id,
                     NoBlockFound: false);
 
-                long shownAt = Environment.TickCount64;
-                await TranslateAndDisplayBlockAsync(currentSlot, block, _dragMonitorId, _dragDpiX, _dragDpiY, shownAt, skipHold: false).ConfigureAwait(false);
+                await TranslateAndDisplayBlockAsync(currentSlot, block, mid, dpiX, dpiY, shownAt, skipHold: false, reuseStatusPosition: true).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                _overlayService.HideAll();
-                _statusIndicator?.Hide();
-                if (!IsStaleOrCanceled(currentSlot))
-                {
-                    SetState(null, AppState.Idle);
-                }
+                Commit(currentSlot, () => TryCancelAndClear(returnIdle: true));
+            }
+            catch (OcrException ex) when (ex.ErrorCode == OcrErrorCode.Cancelled)
+            {
+                Commit(currentSlot, () => TryCancelAndClear(returnIdle: true));
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Drag selection OCR/translation pipeline failed");
-                _overlayService.HideAll();
-                _statusIndicator?.Hide();
-                if (!IsStaleOrCanceled(currentSlot))
-                {
-                    SetState(null, AppState.Idle);
-                }
+                ShowFailure(currentSlot, mid, finalRect, dpiX, dpiY,
+                    ex is OcrException ocr ? OcrFailureMessage.ForCode(ocr.ErrorCode) : "截图或识别失败，请重试");
             }
         });
+    }
+
+    internal void InvalidateRectangleMonitor() => _rectangleAnchorMonitor = null;
+
+    private MonitorInfo? FindRectangleAnchorMonitor()
+    {
+        var monitor = _monitorService.TryGetMonitorFromPoint(_anchorPoint);
+        return monitor != null && monitor.Id == _dragMonitorId && monitor.Bounds.Contains(_anchorPoint)
+            ? monitor
+            : null;
+    }
+
+    private static PhysicalPoint ClampToMonitor(PhysicalPoint point, PhysicalRect bounds)
+        => new(Math.Clamp(point.X, bounds.Left, bounds.Right - 1),
+               Math.Clamp(point.Y, bounds.Top, bounds.Bottom - 1));
+
+    private static PhysicalRect RectangleFromPoints(PhysicalPoint start, PhysicalPoint end)
+        => new(Math.Min(start.X, end.X), Math.Min(start.Y, end.Y),
+               Math.Abs(start.X - end.X), Math.Abs(start.Y - end.Y));
+
+    private void UpdateRectanglePreview(PhysicalPoint cursor)
+    {
+        var monitor = _rectangleAnchorMonitor ??= FindRectangleAnchorMonitor();
+        if (monitor == null)
+        {
+            TryCancelAndClear(returnIdle: true);
+            return;
+        }
+
+        var rect = RectangleFromPoints(_anchorPoint, ClampToMonitor(cursor, monitor.Bounds));
+        if (rect.Width < RectanglePreviewThreshold && rect.Height < RectanglePreviewThreshold)
+        {
+            if (_rectanglePreview is { } old)
+                _overlayService.Hide(old.Monitor);
+            _rectanglePreview = null;
+            return;
+        }
+
+        var box = new PhysicalRect(rect.X, rect.Y, Math.Max(1, rect.Width), Math.Max(1, rect.Height));
+        var position = (Box: box, Monitor: monitor.Id, monitor.DpiX, monitor.DpiY);
+        if (_rectanglePreview == position)
+            return;
+
+        if (_rectanglePreview is { } previous &&
+            previous.Monitor == position.Monitor && previous.DpiX == position.DpiX && previous.DpiY == position.DpiY)
+        {
+            _overlayService.Update(box, position.Monitor, position.DpiX, position.DpiY);
+        }
+        else
+        {
+            if (_rectanglePreview is { } old && old.Monitor != position.Monitor)
+                _overlayService.Hide(old.Monitor);
+            _overlayService.ShowDragging(box, position.Monitor, position.DpiX, position.DpiY);
+        }
+        _rectanglePreview = position;
     }
 
     private void StartDragTimer()
@@ -755,13 +826,11 @@ public class BlockInteractionCoordinator : IDisposable
         lock (_dragLock)
         {
             _isDragging = false;
+            _pendingLineDragReleaseY = null;
+            _rectangleAnchorMonitor = null;
+            _rectanglePreview = null;
         }
         StopDragTimer();
-        if (_dragFrame != null)
-        {
-            ((IDisposable)_dragFrame).Dispose();
-            _dragFrame = null;
-        }
     }
 
     private void OnDragTick(object? sender, EventArgs e)
@@ -775,8 +844,15 @@ public class BlockInteractionCoordinator : IDisposable
 
     internal async Task TriggerDragTickAsync()
     {
-        if (!_isDragging)
+        var slot = _current;
+        if (slot is null || IsStaleOrCanceled(slot) || !_isDragging)
             return;
+
+        if (_isRectangleDrag)
+        {
+            UpdateRectanglePreview(_cursorService.GetPhysicalCursorPos());
+            return;
+        }
 
         var cur = _cursorService.GetPhysicalCursorPos(out var mid);
         var mi = _monitorService.TryGetMonitorFromPoint(cur);
@@ -789,57 +865,6 @@ public class BlockInteractionCoordinator : IDisposable
         else
         {
             _dragMonitorId = mid;
-        }
-
-        if (_settings.Value.EnableDragSelection)
-        {
-            var anchorMon = _monitorService.TryGetMonitorFromPoint(_anchorPoint)
-                           ?? _monitorService.TryGetMonitorFromPoint(cur);
-            if (anchorMon != null)
-            {
-                cur = new PhysicalPoint(
-                    Math.Clamp(cur.X, anchorMon.Bounds.Left, anchorMon.Bounds.Right - 1),
-                    Math.Clamp(cur.Y, anchorMon.Bounds.Top, anchorMon.Bounds.Bottom - 1));
-                _dragMonitorId = anchorMon.Id;
-                _dragDpiX = anchorMon.DpiX;
-                _dragDpiY = anchorMon.DpiY;
-            }
-
-            int minX = Math.Min(_anchorPoint.X, cur.X);
-            int minY = Math.Min(_anchorPoint.Y, cur.Y);
-            int w = Math.Abs(cur.X - _anchorPoint.X);
-            int h = Math.Abs(cur.Y - _anchorPoint.Y);
-
-            if (w < 5 && h < 5)
-                return;
-
-            var freeRect = new PhysicalRect(minX, minY, Math.Max(1, w), Math.Max(1, h));
-            bool isFirstShow = false;
-            lock (_dragLock)
-            {
-                if (_lastExpandedUnion.Width == 0 && _lastExpandedUnion.Height == 0)
-                    isFirstShow = true;
-                _lastExpandedUnion = freeRect;
-            }
-            if (isFirstShow)
-            {
-                _overlayService.Show(freeRect, _dragMonitorId, _dragDpiX, _dragDpiY, preview: false);
-            }
-            if (!_pendingUpdate)
-            {
-                _pendingUpdate = true;
-                _overlayService.Update(freeRect, _dragMonitorId, _dragDpiX, _dragDpiY);
-                var disp = System.Windows.Application.Current?.Dispatcher;
-                if (disp != null)
-                {
-                    _ = disp.InvokeAsync(() => { _pendingUpdate = false; }, DispatcherPriority.Background);
-                }
-                else
-                {
-                    _pendingUpdate = false;
-                }
-            }
-            return;
         }
 
         if (_dragOcr == null)
@@ -858,7 +883,7 @@ public class BlockInteractionCoordinator : IDisposable
                 var disp = System.Windows.Application.Current?.Dispatcher;
                 if (disp != null)
                 {
-                    _ = disp.InvokeAsync(() => { _pendingUpdate = false; }, DispatcherPriority.Background);
+                    _ = disp.InvokeAsync(() => Commit(slot, () => _pendingUpdate = false), DispatcherPriority.Background);
                 }
                 else
                 {
@@ -891,7 +916,7 @@ public class BlockInteractionCoordinator : IDisposable
                         var disp = System.Windows.Application.Current?.Dispatcher;
                         if (disp != null)
                         {
-                            _ = disp.InvokeAsync(() => { _pendingUpdate = false; }, DispatcherPriority.Background);
+                            _ = disp.InvokeAsync(() => Commit(slot, () => _pendingUpdate = false), DispatcherPriority.Background);
                         }
                         else
                         {
@@ -909,34 +934,42 @@ public class BlockInteractionCoordinator : IDisposable
         if (!_hasExpandedCapture && !_dragCaptureRegion.IsEmpty && cur.Y > _dragCaptureRegion.Bottom - DpiScale.Px(20, _dragDpiY)
             && _dragCaptureRegion.Height < DpiScale.Px(1200, _dragDpiY))
         {
-            // optimistic guard to avoid concurrent re-entry; reset on failure to allow retry
             _hasExpandedCapture = true;
+            var anchor = _anchorPoint;
+            var midForCapture = _dragMonitorId;
+            var dpiX = _dragDpiX;
+            var dpiY = _dragDpiY;
             try
             {
-                var newSize = new PhysicalSize(DpiScale.Px(1200, _dragDpiX), DpiScale.Px(1200, _dragDpiY));
-                var frame = await _retryCoordinator.Capture.CaptureAroundAsync(_anchorPoint, newSize).ConfigureAwait(false);
-                var newFrameRegion = frame.Region;
-                var band = MakeBand(_anchorPoint, DpiScale.Px(600, _dragDpiY));
-                var newOcr = await _retryCoordinator.Ocr.RecognizeAsync(frame, band).ConfigureAwait(false);
-                ((IDisposable)frame).Dispose();
-                lock (_dragLock)
+                var newSize = new PhysicalSize(DpiScale.Px(1200, dpiX), DpiScale.Px(1200, dpiY));
+                using var frame = await _retryCoordinator.Capture.CaptureAroundAsync(anchor, newSize, slot.Token).ConfigureAwait(false);
+                if (IsStaleOrCanceled(slot)) return;
+                var band = MakeBand(anchor, DpiScale.Px(600, dpiY));
+                var newOcr = await _retryCoordinator.Ocr.RecognizeAsync(frame, band, slot.Token).ConfigureAwait(false);
+                Commit(slot, () =>
                 {
+                    if (!_isDragging) return;
                     _dragOcr = newOcr;
-                    _dragCaptureRegion = newOcr.CaptureRegion.IsEmpty ? newFrameRegion : newOcr.CaptureRegion;
-                }
-                if (_dragFrame != null) { ((IDisposable)_dragFrame).Dispose(); _dragFrame = null; }
-                // 新 OCR 已替换 _dragOcr 引用，缓存会在下次 GetOrCreate 时自动重建；此处直接用缓存路径
-                var expandedAfter = ExpandSelectedLinesCached(newOcr.Lines, _anchorPoint, cur.Y, newOcr);
-                if (!expandedAfter.IsEmpty && !expandedAfter.Equals(_lastExpandedUnion))
-                {
-                    lock (_dragLock) { _lastExpandedUnion = expandedAfter; }
-                    _overlayService.Update(expandedAfter, _dragMonitorId, _dragDpiX, _dragDpiY);
-                }
+                    _dragCaptureRegion = newOcr.CaptureRegion.IsEmpty ? frame.Region : newOcr.CaptureRegion;
+                    var cursor = _cursorService.GetPhysicalCursorPos(out _);
+                    var expandedAfter = ExpandSelectedLinesCached(newOcr.Lines, anchor, cursor.Y, newOcr);
+                    if (!expandedAfter.IsEmpty && !expandedAfter.Equals(_lastExpandedUnion))
+                    {
+                        _lastExpandedUnion = expandedAfter;
+                        _overlayService.Update(expandedAfter, midForCapture, dpiX, dpiY);
+                    }
+                });
+            }
+            catch (OperationCanceledException) when (slot.Token.IsCancellationRequested)
+            {
+            }
+            catch (OcrException ex) when (ex.ErrorCode == OcrErrorCode.Cancelled && slot.Token.IsCancellationRequested)
+            {
             }
             catch (Exception ex)
             {
-                _hasExpandedCapture = false;
                 _logger.LogDebug(ex, "Drag capture expansion failed");
+                Commit(slot, () => { if (_isDragging) _hasExpandedCapture = false; });
             }
         }
     }
@@ -961,17 +994,6 @@ public class BlockInteractionCoordinator : IDisposable
         }
     }
 
-    internal void SetDragFrameForTest(ScreenFrame frame)
-    {
-        if (_dragFrame != null) ((IDisposable)_dragFrame).Dispose();
-        _dragFrame = frame;
-        lock (_dragLock)
-        {
-            _dragCaptureRegion = frame.Region;
-            _hasExpandedCapture = false;
-        }
-    }
-
     internal void HandleHoldEndForTest()
     {
         HandleHoldEnd();
@@ -979,12 +1001,15 @@ public class BlockInteractionCoordinator : IDisposable
 
     internal void HandleHoldStartForTest(PhysicalPoint anchor)
     {
+        var slot = new OperationSlot(Guid.NewGuid(), new CancellationTokenSource(), AppState.Capturing);
+        _session.Begin(this, () => ClearBlockOperation(returnIdle: true), () => _current = slot);
         _anchorPoint = anchor;
         lock (_dragLock)
         {
             _isDragging = true;
             _hasExpandedCapture = false;
-            if (_settings.Value.EnableDragSelection)
+            _isRectangleDrag = _settings.Value.EnableDragSelection;
+            if (_isRectangleDrag)
             {
                 _lastExpandedUnion = new PhysicalRect(anchor.X, anchor.Y, 0, 0);
             }
@@ -998,7 +1023,7 @@ public class BlockInteractionCoordinator : IDisposable
                 _lastExpandedUnion = _dragInitialUnion;
             }
         }
-        if (!_settings.Value.EnableDragSelection)
+        if (!_isRectangleDrag)
         {
             _overlayService.Show(_lastExpandedUnion, _dragMonitorId, _dragDpiX, _dragDpiY, preview: true);
         }
@@ -1029,7 +1054,6 @@ public class BlockInteractionCoordinator : IDisposable
     public void Stop()
     {
         if (!_started || _disposed) return;
-        StopDragging();
         TryCancelAndClear(returnIdle: true);
         _started = false;
         if (_logger.IsEnabled(LogLevel.Debug))
@@ -1046,18 +1070,7 @@ public class BlockInteractionCoordinator : IDisposable
         {
             _hotkeyBroker.BlockHoldStateChanged -= OnBlockHoldStateChanged;
         }
-        StopDragging();
-
-        var old = Interlocked.Exchange(ref _current, null);
-        if (old != null)
-        {
-            old.Cts.Cancel();
-            old.Cts.Dispose();
-        }
-
-        _overlayService.HideAll();
-        _statusIndicator?.Hide();
-        _popupService.HideAll();
+        TryCancelAndClear(returnIdle: true);
     }
 
     private async Task<BlockSelectionResult?> TryProbeBlockAsync(OperationSlot slot, PhysicalPoint cursor)
@@ -1065,7 +1078,7 @@ public class BlockInteractionCoordinator : IDisposable
         if (!_settings.Value.EnableSelectedTextProbe || _selectedTextProbe is null) return null;
         try
         {
-            var result = await _selectedTextProbe.ProbeAsync(cursor, slot.Cts.Token).ConfigureAwait(false);
+            var result = await _selectedTextProbe.ProbeAsync(cursor, slot.Token).ConfigureAwait(false);
             if (result is null) return null;
             var text = SelectedTextProbePolicy.Normalize(result.Text);
             if (!SelectedTextProbePolicy.IsAdoptable(text, SelectedTextProbePolicy.BlockModeMaxChars)) return null;
@@ -1089,27 +1102,31 @@ public class BlockInteractionCoordinator : IDisposable
         }
     }
 
-    private async Task TranslateAndDisplayBlockAsync(OperationSlot slot, BlockSelectionResult block, MonitorId mid, uint dpiX, uint dpiY, long overlayShownAt, bool skipHold)
+    private async Task TranslateAndDisplayBlockAsync(OperationSlot slot, BlockSelectionResult block, MonitorId mid,
+        uint dpiX, uint dpiY, long overlayShownAt, bool skipHold, bool reuseStatusPosition = false)
     {
         try
         {
             if (IsStaleOrCanceled(slot)) return;
             if (string.IsNullOrWhiteSpace(block.BlockText))
             {
-                _overlayService.HideAll();
-                _statusIndicator?.Hide();
-                SetState(null, AppState.Idle);
+                Commit(slot, () => TryCancelAndClear(returnIdle: true));
                 return;
             }
-            SetState(slot, AppState.Translating);
-            _statusIndicator?.Show(mid, block.UnionBox, dpiX, dpiY, "正在翻译…");
+            Commit(slot, () =>
+            {
+                SetState(slot, AppState.Translating);
+                if (reuseStatusPosition)
+                    _statusIndicator?.Update("正在翻译…");
+                else
+                    _statusIndicator?.Show(mid, block.UnionBox, dpiX, dpiY, "正在翻译…");
+            });
             bool isFirstChunk = true;
             var translation = await _translationRouter.TranslateBlockStreamAsync(
                 block.BlockText,
                 _settings.Value.TargetLanguage,
-                onChunk: delta =>
+                onChunk: delta => Commit(slot, () =>
                 {
-                    if (IsStaleOrCanceled(slot)) return;
                     if (isFirstChunk)
                     {
                         isFirstChunk = false;
@@ -1118,8 +1135,8 @@ public class BlockInteractionCoordinator : IDisposable
                         _popupService.ShowStreamingStart(block, mid, block.UnionBox, dpiX, dpiY);
                     }
                     _popupService.AppendChunk(delta);
-                },
-                slot.Cts.Token).ConfigureAwait(false);
+                }),
+                slot.Token).ConfigureAwait(false);
             if (IsStaleOrCanceled(slot)) return;
             if (isFirstChunk)
             {
@@ -1133,7 +1150,7 @@ public class BlockInteractionCoordinator : IDisposable
                     {
                         try
                         {
-                            await Task.Delay(remaining, slot.Cts.Token).ConfigureAwait(false);
+                            await Task.Delay(remaining, slot.Token).ConfigureAwait(false);
                         }
                         catch (OperationCanceledException)
                         {
@@ -1142,111 +1159,98 @@ public class BlockInteractionCoordinator : IDisposable
                         if (IsStaleOrCanceled(slot)) return;
                     }
                 }
-                SetState(slot, AppState.Displaying);
-                _statusIndicator?.Hide();
-                _popupService.Show(block, translation, mid, block.UnionBox, dpiX, dpiY);
-                _popupService.MarkStreamCompleted();
             }
-            else
+            Commit(slot, () =>
             {
+                if (isFirstChunk)
+                {
+                    SetState(slot, AppState.Displaying);
+                    _statusIndicator?.Hide();
+                    _popupService.Show(block, translation, mid, block.UnionBox, dpiX, dpiY);
+                }
                 _popupService.MarkStreamCompleted();
-            }
-            ScheduleSelectionAutoHide(slot);
+                ScheduleSelectionAutoHide(slot);
+            });
         }
         catch (TranslationException te)
         {
             _logger.LogWarning("Block translation error: Code={Code}, Message={Message}", te.ErrorCode, te.Message);
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            if (!IsStaleOrCanceled(slot))
-            {
-                _popupService.ShowError(mid, block.UnionBox, dpiX, dpiY, TranslationErrorMessage.ForCode(te.ErrorCode), slot.Id);
-            }
-            SetState(null, AppState.Idle);
+            ShowFailure(slot, mid, block.UnionBox, dpiX, dpiY, TranslationErrorMessage.ForCode(te.ErrorCode));
         }
         catch (OperationCanceledException)
         {
             _logger.LogDebug("Block translation cancelled (slot {Id})", slot.Id);
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            _popupService.HideAll();
-            SetState(null, AppState.Idle);
+            Commit(slot, () => TryCancelAndClear(returnIdle: true));
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Block translation unexpected error");
+            ShowFailure(slot, mid, block.UnionBox, dpiX, dpiY, "翻译失败，请稍后重试");
+        }
+    }
+
+    private void ShowFailure(OperationSlot slot, MonitorId monitor, PhysicalRect box, uint dpiX, uint dpiY, string message)
+    {
+        Commit(slot, () =>
+        {
             _overlayService.HideAll();
             _statusIndicator?.Hide();
-            if (!IsStaleOrCanceled(slot))
-            {
-                _popupService.ShowError(mid, block.UnionBox, dpiX, dpiY, "翻译失败，请稍后重试", slot.Id);
-            }
-            SetState(null, AppState.Idle);
-        }
+            _popupService.ShowError(monitor, box, dpiX, dpiY, message, slot.Id);
+            SetState(slot, AppState.Idle);
+        });
     }
 
     private void SetState(OperationSlot? slot, AppState s)
     {
-        lock (_stateLock)
-        {
-            State = s;
-            if (slot != null)
-            {
-                slot.State = s;
-            }
-            if (_logger.IsEnabled(LogLevel.Debug))
-                _logger.LogDebug("Block State -> {S}", s);
-        }
+        State = s;
+        if (slot != null) slot.State = s;
+        _logger.LogDebug("Block State -> {S}", s);
     }
 
     private bool IsStaleOrCanceled(OperationSlot slot)
     {
-        return slot != _current || slot.Cts.IsCancellationRequested;
+        return slot != _current || slot.Token.IsCancellationRequested;
     }
+
+    private void Commit(OperationSlot slot, Action action) => _session.Run(() =>
+    {
+        if (!IsStaleOrCanceled(slot)) action();
+    });
 
     /// <summary>选定框展示后 SelectionAutoHideMs 自动收起（Popup 保留）；新任务/Esc 会取消。</summary>
     private void ScheduleSelectionAutoHide(OperationSlot slot)
     {
-        _selectionAutoHideCts?.Cancel();
-        _selectionAutoHideCts?.Dispose();
-        var cts = new CancellationTokenSource();
-        _selectionAutoHideCts = cts;
-        // AutoHide 内部只 catch 取消；HideAll 等意外异常由这里观察，避免 UnobservedTaskException
-        _ = AutoHideOverlayAsync(slot, cts.Token).ContinueWith(t =>
+        _ = AutoHideOverlayAsync(slot).ContinueWith(t =>
         {
             try { _logger.LogDebug(t.Exception, "[BlockCoord] Auto-hide faulted (non-fatal)"); } catch { }
         }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
     }
 
-    private async Task AutoHideOverlayAsync(OperationSlot slot, CancellationToken token)
+    private async Task AutoHideOverlayAsync(OperationSlot slot)
     {
         try
         {
-            await Task.Delay(SelectionOptions.SelectionAutoHideMs, token).ConfigureAwait(false);
+            await Task.Delay(SelectionOptions.SelectionAutoHideMs, slot.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             return;
         }
-        // 仅当该操作仍是当前任务时才收起，避免误隐藏新任务的选定框
-        if (!IsStaleOrCanceled(slot))
-        {
-            _overlayService.HideAll();
-        }
+        Commit(slot, _overlayService.HideAll);
     }
 
-    public void TryCancelAndClear(bool returnIdle)
+    public void TryCancelAndClear(bool returnIdle) => _session.Cancel(this, () => ClearBlockOperation(returnIdle));
+
+    private void ClearBlockOperation(bool returnIdle)
     {
         StopDragging();
-        var old = Interlocked.Exchange(ref _current, null);
+        var old = _current;
+        _current = null;
         if (old != null)
         {
             old.Cts.Cancel();
             old.Cts.Dispose();
         }
-        _selectionAutoHideCts?.Cancel();
-        _selectionAutoHideCts?.Dispose();
-        _selectionAutoHideCts = null;
         _overlayService.HideAll();
         _statusIndicator?.Hide();
         _popupService.HideAll();
@@ -1292,17 +1296,12 @@ public class BlockInteractionCoordinator : IDisposable
         PhysicalRect fallbackBox = new PhysicalRect(anchor.X - 100, anchor.Y - 50, 200, 100);
 
         var newSlot = new OperationSlot(Guid.NewGuid(), new CancellationTokenSource(), AppState.Capturing);
-        var oldSlot = Interlocked.Exchange(ref _current, newSlot);
-        if (oldSlot != null)
+        _session.Begin(this, () => ClearBlockOperation(returnIdle: true), () =>
         {
-            oldSlot.Cts.Cancel();
-            oldSlot.Cts.Dispose();
-        }
-
-        SetState(newSlot, AppState.Capturing);
-
-        // 立即显示"识别中"反馈：块模式要做截图 + OCR 检索，无反馈期间最易被误判为卡死
-        _statusIndicator?.Show(mid, new PhysicalRect(anchor.X - 4, anchor.Y - 4, 8, 8), dpiX, dpiY, "正在识别…");
+            _current = newSlot;
+            SetState(newSlot, AppState.Capturing);
+            _statusIndicator?.Show(mid, new PhysicalRect(anchor.X - 4, anchor.Y - 4, 8, 8), dpiX, dpiY, "正在识别…");
+        });
 
         try
         {
@@ -1313,8 +1312,11 @@ public class BlockInteractionCoordinator : IDisposable
             {
                 if (IsStaleOrCanceled(newSlot)) return;
                 unionBox = probeBlock.UnionBox;
-                SetState(newSlot, AppState.OverlayVisible);
-                _overlayService.Show(probeBlock.UnionBox, mid, dpiX, dpiY);
+                Commit(newSlot, () =>
+                {
+                    SetState(newSlot, AppState.OverlayVisible);
+                    _overlayService.Show(probeBlock.UnionBox, mid, dpiX, dpiY);
+                });
                 long overlayShownAtProbe = Environment.TickCount64;
                 if (IsStaleOrCanceled(newSlot)) return;
                 await TranslateAndDisplayBlockAsync(newSlot, probeBlock, mid, dpiX, dpiY, overlayShownAtProbe, skipHold: true).ConfigureAwait(false);
@@ -1322,43 +1324,14 @@ public class BlockInteractionCoordinator : IDisposable
             }
             if (IsStaleOrCanceled(newSlot)) return;
 
-            var (ocr, block, captures) = await _retryCoordinator.SelectBlockWithRetryAsync(
-                anchor, mid, dpiX, dpiY, newSlot.Cts.Token).ConfigureAwait(false);
+            var (_, block, captures) = await _retryCoordinator.SelectBlockWithRetryAsync(
+                anchor, mid, dpiX, dpiY, newSlot.Token).ConfigureAwait(false);
 
             if (IsStaleOrCanceled(newSlot)) return;
 
-            // Store for potential drag expansion (Task2: hold-drag uses already OCRed lines)
-            lock (_dragLock)
-            {
-                _dragOcr = ocr;
-                _dragBlock = block;
-                _dragInitialUnion = block.UnionBox;
-                _lastExpandedUnion = block.UnionBox;
-                _dragCaptureRegion = ocr.CaptureRegion;
-                _hasExpandedCapture = false;
-                _anchorPoint = anchor;
-                _dragMonitorId = mid;
-                _dragDpiX = dpiX;
-                _dragDpiY = dpiY;
-            }
-
-            SetState(newSlot, AppState.Selecting);
-            SetState(newSlot, AppState.OverlayVisible);
-
             if (block.NoBlockFound)
             {
-                _overlayService.HideAll();
-                _statusIndicator?.Hide();
-                if (!IsStaleOrCanceled(newSlot))
-                {
-                    _popupService.ShowError(mid, fallbackBox, dpiX, dpiY,
-                        "未检测到段落文本，请将鼠标移到英文段落文字上再按 Alt+2", newSlot.Id);
-                }
-                else
-                {
-                    _popupService.HideAll();
-                }
-                SetState(null, AppState.Idle);
+                ShowFailure(newSlot, mid, fallbackBox, dpiX, dpiY, "未检测到段落文本，请将鼠标移到段落文字上再按区域快捷键");
                 return;
             }
 
@@ -1378,8 +1351,12 @@ public class BlockInteractionCoordinator : IDisposable
                         line.Box.X, line.Box.Y, line.Box.Width, line.Box.Height, TruncateForLog(line.Text, 40));
                 }
             }
-            _overlayService.Show(block.UnionBox, mid, dpiX, dpiY);
-            _statusIndicator?.Show(mid, block.UnionBox, dpiX, dpiY, "正在翻译…");
+            Commit(newSlot, () =>
+            {
+                SetState(newSlot, AppState.OverlayVisible);
+                _overlayService.Show(block.UnionBox, mid, dpiX, dpiY);
+                _statusIndicator?.Show(mid, block.UnionBox, dpiX, dpiY, "正在翻译…");
+            });
             long overlayShownAt = Environment.TickCount64;
 
             if (IsStaleOrCanceled(newSlot)) return;
@@ -1389,72 +1366,27 @@ public class BlockInteractionCoordinator : IDisposable
         catch (TranslationException te)
         {
             _logger.LogWarning("Block pipeline translation error: Code={Code}, Message={Message}", te.ErrorCode, te.Message);
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            var errorBox = unionBox ?? fallbackBox;
-            if (!IsStaleOrCanceled(newSlot))
-            {
-                _popupService.ShowError(mid, errorBox, dpiX, dpiY, TranslationErrorMessage.ForCode(te.ErrorCode), newSlot.Id);
-            }
-            else
-            {
-                _popupService.HideAll();
-            }
-            SetState(null, AppState.Idle);
+            ShowFailure(newSlot, mid, unionBox ?? fallbackBox, dpiX, dpiY, TranslationErrorMessage.ForCode(te.ErrorCode));
         }
-        catch (Core.Ocr.OcrException oex) when (oex.ErrorCode == Core.Ocr.OcrErrorCode.Cancelled)
+        catch (OcrException oex) when (oex.ErrorCode == OcrErrorCode.Cancelled)
         {
             _logger.LogDebug("Operation {Id} OCR cancelled", newSlot.Id);
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            _popupService.HideAll();
-            SetState(null, AppState.Idle);
+            Commit(newSlot, () => TryCancelAndClear(returnIdle: true));
         }
-        catch (Core.Ocr.OcrException oex)
+        catch (OcrException oex)
         {
             _logger.LogError(oex, "Block pipeline OCR error: Code={Code}", oex.ErrorCode);
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            var errorBox = unionBox ?? fallbackBox;
-            if (!IsStaleOrCanceled(newSlot))
-            {
-                var msg = oex.ErrorCode switch
-                {
-                    Core.Ocr.OcrErrorCode.ModelLoadFailed => "OCR 模型加载失败",
-                    Core.Ocr.OcrErrorCode.InferenceFailed => "OCR 识别失败，请重试",
-                    _ => "OCR 处理失败"
-                };
-                _popupService.ShowError(mid, errorBox, dpiX, dpiY, msg, newSlot.Id);
-            }
-            else
-            {
-                _popupService.HideAll();
-            }
-            SetState(null, AppState.Idle);
+            ShowFailure(newSlot, mid, unionBox ?? fallbackBox, dpiX, dpiY, OcrFailureMessage.ForCode(oex.ErrorCode));
         }
         catch (OperationCanceledException)
         {
             _logger.LogDebug("Operation {Id} cancelled", newSlot.Id);
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            _popupService.HideAll();
-            SetState(null, AppState.Idle);
+            Commit(newSlot, () => TryCancelAndClear(returnIdle: true));
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Block pipeline error");
-            _overlayService.HideAll();
-            _statusIndicator?.Hide();
-            var errorBox = unionBox ?? fallbackBox;
-            if (!IsStaleOrCanceled(newSlot))
-            {
-                _popupService.ShowError(mid, errorBox, dpiX, dpiY, "翻译失败，请稍后再试", newSlot.Id);
-            }
-            else
-            {
-                _popupService.HideAll();
-            }
-            SetState(null, AppState.Idle);
+            ShowFailure(newSlot, mid, unionBox ?? fallbackBox, dpiX, dpiY, "翻译失败，请稍后再试");
         }
     }
 }

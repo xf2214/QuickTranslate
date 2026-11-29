@@ -40,6 +40,7 @@ public class AppSettings
     private string _customLlmBaseUrl = "";
     private string _customLlmModel = "";
     private string? _resolvedApiKey;
+    private (TranslationProviderKind Provider, Uri Endpoint)? _resolvedApiKeyScope;
     private bool _customLlmRequireApiKey = true;
     private bool _customLlmUseStreaming = true;
     private bool _customLlmSendTemperature = true;
@@ -62,15 +63,18 @@ public class AppSettings
         public TranslationSettingsSnapshot Settings { get; }
         [System.Text.Json.Serialization.JsonIgnore]
         public string? ApiKey { get; }
-        internal TranslationRequestSettings(TranslationSettingsSnapshot settings, string? apiKey)
-            => (Settings, ApiKey) = (settings, apiKey);
+        [System.Text.Json.Serialization.JsonIgnore]
+        public (TranslationProviderKind Provider, Uri Endpoint)? ApiKeyScope { get; }
+        internal TranslationRequestSettings(TranslationSettingsSnapshot settings, string? apiKey,
+            (TranslationProviderKind Provider, Uri Endpoint)? apiKeyScope)
+            => (Settings, ApiKey, ApiKeyScope) = (settings, apiKey, apiKeyScope);
         public override string ToString() => nameof(TranslationRequestSettings);
     }
 
     public TranslationRequestSettings CaptureTranslationRequestSettings()
     {
         lock (_translationSettingsLock)
-            return new(CaptureTranslationSettings(), _resolvedApiKey);
+            return new(CaptureTranslationSettings(), _resolvedApiKey, _resolvedApiKeyScope);
     }
 
     public TranslationSettingsSnapshot CaptureTranslationSettings()
@@ -167,7 +171,19 @@ public class AppSettings
     public string? ResolvedApiKey
     {
         get { lock (_translationSettingsLock) return _resolvedApiKey; }
-        set => SetTranslationSetting(ref _resolvedApiKey, value);
+        set => SetResolvedApiKey(value, null);
+    }
+
+    public void SetResolvedApiKey(string? apiKey, TranslationProviderKind provider, Uri? endpoint)
+        => SetResolvedApiKey(apiKey, endpoint is null ? null : (provider, endpoint));
+
+    private void SetResolvedApiKey(string? apiKey, (TranslationProviderKind Provider, Uri Endpoint)? scope)
+    {
+        lock (_translationSettingsLock)
+        {
+            SetTranslationSetting(ref _resolvedApiKey, apiKey);
+            SetTranslationSetting(ref _resolvedApiKeyScope, scope);
+        }
     }
 
     /// <summary>Endpoint and model are configured; authentication policy is checked by the provider.</summary>
@@ -215,7 +231,7 @@ public class AppSettings
             CustomLlmRequireApiKey = snapshot.RequireApiKey;
             CustomLlmUseStreaming = snapshot.UseStreaming;
             CustomLlmSendTemperature = snapshot.SendTemperature;
-            ResolvedApiKey = request.ApiKey;
+            SetResolvedApiKey(request.ApiKey, request.ApiKeyScope);
         }
     }
 }

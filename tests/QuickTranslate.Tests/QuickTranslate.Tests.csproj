@@ -22,6 +22,7 @@
     <ProjectReference Include="..\..\src\QuickTranslate.Platform\QuickTranslate.Platform.csproj" />
     <ProjectReference Include="..\..\src\QuickTranslate.App\QuickTranslate.App.csproj" />
     <ProjectReference Include="..\..\src\QuickTranslate.TextToSpeech\QuickTranslate.TextToSpeech.csproj" />
+    <ProjectReference Include="..\..\benchmarks\QuickTranslate.Benchmarks\QuickTranslate.Benchmarks.csproj" />
   </ItemGroup>
   <!-- OCR 模型（det/rec/cls.onnx、ppocr_keys.txt）会经 ProjectReference 从 App 传递到测试输出目录，
        导致 OcrEngineFallbackTests 的"模型缺失"场景在开发机上误命中真实模型而失败。

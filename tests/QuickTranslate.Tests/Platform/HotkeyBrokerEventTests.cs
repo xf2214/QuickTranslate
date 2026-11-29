@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using QuickTranslate.Core.Abstractions;
+using QuickTranslate.Core.Geometry;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Platform.Hotkeys;
 using Xunit;
@@ -48,7 +49,7 @@ public class FakeGlobalHotkeyService : IGlobalHotkeyService
         KeyStateChanged?.Invoke(this, new KeyStateChangedEventArgs(id, KeyStatePhase.Down, null, now));
     }
 
-    public void RaiseKeyUp(int id)
+    public void RaiseKeyUp(int id, PhysicalPoint? releasePoint = null)
     {
         var now = DateTimeOffset.UtcNow;
         TimeSpan? duration = null;
@@ -57,7 +58,8 @@ public class FakeGlobalHotkeyService : IGlobalHotkeyService
             duration = now - down;
             _fakeDownTimes.Remove(id);
         }
-        KeyStateChanged?.Invoke(this, new KeyStateChangedEventArgs(id, KeyStatePhase.Up, duration, now));
+        KeyStateChanged?.Invoke(this, new KeyStateChangedEventArgs(id, KeyStatePhase.Up, duration, now)
+            { ReleasePoint = releasePoint });
     }
 }
 

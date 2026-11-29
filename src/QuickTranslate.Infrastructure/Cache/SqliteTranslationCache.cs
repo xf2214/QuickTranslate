@@ -39,28 +39,34 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
             Cache = SqliteCacheMode.Shared
         }.ToString();
         _conn = new SqliteConnection(connectionString);
-        _conn.Open();
+        try
+        {
+            _conn.Open();
 
-        // 性能关键：默认 rollback journal + FULL fsync 下单次写实测 ~6ms，
-        // 而 L2 读写都在“识别→翻译”关键路径上。WAL + synchronous=NORMAL
-        // 把写降到亚毫秒级，且对单写者多读者的翻译缓存场景完全安全。
-        using (var pragma = _conn.CreateCommand())
-        {
-            pragma.CommandText = "PRAGMA journal_mode=WAL;";
-            pragma.ExecuteScalar();
-        }
-        using (var pragma = _conn.CreateCommand())
-        {
-            pragma.CommandText = "PRAGMA synchronous=NORMAL;";
-            pragma.ExecuteNonQuery();
-        }
+            // WAL + synchronous=NORMAL reduces synchronous disk writes on the translation hot path.
+            using (var pragma = _conn.CreateCommand())
+            {
+                pragma.CommandText = "PRAGMA journal_mode=WAL;";
+                pragma.ExecuteScalar();
+            }
+            using (var pragma = _conn.CreateCommand())
+            {
+                pragma.CommandText = "PRAGMA synchronous=NORMAL;";
+                pragma.ExecuteNonQuery();
+            }
 
-        EnsureTablesCreated();
-        _rowCount = CountRows();
-        if (_rowCount > _maxKeep)
+            EnsureTablesCreated();
+            _rowCount = CountRows();
+            if (_rowCount > _maxKeep)
+            {
+                try { _rowCount -= TrimCore(_maxKeep); }
+                catch (Exception ex) when (IsRecoverable(ex)) { LogFailure("CACHE_L2_TRIM", ex); }
+            }
+        }
+        catch
         {
-            try { _rowCount -= TrimCore(_maxKeep); }
-            catch (Exception ex) when (IsRecoverable(ex)) { LogFailure("CACHE_L2_TRIM", ex); }
+            _conn.Dispose();
+            throw;
         }
     }
 
@@ -217,6 +223,7 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
                 cmd.CommandText = "DELETE FROM translation_cache;";
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
+            _rowCount = 0;
             try
             {
                 using var vacCmd = _conn.CreateCommand();
@@ -227,12 +234,12 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
             {
                 LogFailure("CACHE_L2_VACUUM", ex);
             }
-            _rowCount = 0;
         }
         catch (Exception ex) when (IsRecoverable(ex))
         {
             ct.ThrowIfCancellationRequested();
             LogFailure("CACHE_L2_CLEAR", ex);
+            throw;
         }
         finally { _gate.Release(); }
     }

@@ -43,9 +43,10 @@ public class FakeHotkeyBroker : IHotkeyBroker
     public void RaiseHotkeyFired(HotkeyEventType type)
         => HotkeyFired?.Invoke(this, new HotkeyEvent(type, DateTimeOffset.Now));
 
-    public void RaiseBlockHoldStateChanged(HotkeyHoldPhase phase, TimeSpan? duration = null)
+    public void RaiseBlockHoldStateChanged(HotkeyHoldPhase phase, TimeSpan? duration = null, PhysicalPoint? releasePoint = null)
         => BlockHoldStateChanged?.Invoke(this, new HotkeyHoldEventArgs(
-            HotkeyEventType.Block, phase, duration ?? TimeSpan.FromMilliseconds(400), DateTimeOffset.Now, 0xB002));
+            HotkeyEventType.Block, phase, duration ?? TimeSpan.FromMilliseconds(400), DateTimeOffset.Now, 0xB002)
+            { ReleasePoint = releasePoint });
 }
 
 public class FakeAppLifecycle : IAppLifecycle
@@ -65,9 +66,13 @@ public class FakeCursorService : ICursorService
 {
     public PhysicalPoint CursorPos { get; set; } = new(100, 100);
     public MonitorId OutMonitorId { get; set; } = new(new IntPtr(1), @"\\.\DISPLAY1");
+    public int MonitorLookupCount { get; private set; }
+
+    public PhysicalPoint GetPhysicalCursorPos() => CursorPos;
 
     public PhysicalPoint GetPhysicalCursorPos(out MonitorId monitorId)
     {
+        MonitorLookupCount++;
         monitorId = OutMonitorId;
         return CursorPos;
     }
@@ -85,10 +90,12 @@ public class FakeMonitorService : IMonitorService
         IsPrimary: true);
 
     public Func<IntPtr, MonitorId>? MonitorFromWindowFunc { get; set; }
+    public Func<PhysicalPoint, MonitorInfo?>? TryGetMonitorFromPointFunc { get; set; }
 
     public IReadOnlyList<MonitorInfo> EnumerateMonitors() => new[] { Primary };
 
-    public MonitorInfo? TryGetMonitorFromPoint(PhysicalPoint pt) => Primary;
+    public MonitorInfo? TryGetMonitorFromPoint(PhysicalPoint pt)
+        => TryGetMonitorFromPointFunc is { } find ? find(pt) : Primary;
 
     public MonitorInfo? TryGetPrimary() => Primary;
 
@@ -106,6 +113,8 @@ public class FakeScreenCapture : IScreenCapture
     public List<PhysicalSize> CaptureAroundSizes { get; } = new();
     public Queue<ScreenFrame> QueuedFrames { get; } = new();
     public Func<PhysicalPoint, PhysicalSize, ScreenFrame>? CaptureAroundFunc { get; set; }
+    public List<ScreenFrame> CapturedRectFrames { get; } = new();
+    public Func<PhysicalRect, MonitorId?, ScreenFrame>? CaptureRectFunc { get; set; }
 
     public Task<ScreenFrame> CaptureAroundAsync(PhysicalPoint anchor, PhysicalSize size, CancellationToken ct = default)
     {
@@ -118,7 +127,9 @@ public class FakeScreenCapture : IScreenCapture
 
     public Task<ScreenFrame> CaptureRectAsync(PhysicalRect region, MonitorId? monitorHint = null, CancellationToken ct = default)
     {
-        return Task.FromResult(CreateFrame(region, monitorHint ?? MonitorId.Empty));
+        var frame = CaptureRectFunc?.Invoke(region, monitorHint) ?? CreateFrame(region, monitorHint ?? MonitorId.Empty);
+        CapturedRectFrames.Add(frame);
+        return Task.FromResult(frame);
     }
 
     public static ScreenFrame CreateFrame(PhysicalRect region, MonitorId monitorId)
@@ -131,7 +142,10 @@ public class FakeScreenCapture : IScreenCapture
 public class FakeOcrEngine : IOcrEngine
 {
     public TaskCompletionSource<OcrLayoutResult> RecognizeTcs { get; set; } = new();
+    public TaskCompletionSource RecognitionStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public int RecognizeCount { get; private set; }
+    public bool IgnoreCancellation { get; set; }
+    public CancellationToken LastRecognitionToken { get; private set; }
     public Func<Exception>? InferenceFailureFactory { get; set; }
     /// <summary>每次识别调用收到的焦点带（Block 模式：光标 ±120px；Word 模式：光标 ±1.5 行高）。</summary>
     public List<PhysicalRect?> FocusBands { get; } = new();
@@ -173,6 +187,8 @@ public class FakeOcrEngine : IOcrEngine
     private async Task<OcrLayoutResult> RecognizeCoreAsync(ScreenFrame frame, CancellationToken ct)
     {
         RecognizeCount++;
+        LastRecognitionToken = ct;
+        RecognitionStarted.TrySetResult();
         var tcs = RecognizeTcs;
         var failureFactory = InferenceFailureFactory;
         try
@@ -184,11 +200,11 @@ public class FakeOcrEngine : IOcrEngine
                 tcs.TrySetException(ex);
             }
 
-            var cancelTask = Task.Delay(Timeout.Infinite, ct);
-            var completed = await Task.WhenAny(tcs.Task, cancelTask).ConfigureAwait(false);
-            if (completed == cancelTask)
+            if (!IgnoreCancellation)
             {
-                ct.ThrowIfCancellationRequested();
+                var cancelTask = Task.Delay(Timeout.Infinite, ct);
+                var completed = await Task.WhenAny(tcs.Task, cancelTask).ConfigureAwait(false);
+                if (completed == cancelTask) ct.ThrowIfCancellationRequested();
             }
             var result = await tcs.Task.ConfigureAwait(false);
             return result;
@@ -280,6 +296,7 @@ public class FakeTranslationRouter : ITranslationRouter
 {
     public TaskCompletionSource<TranslationResult> TranslateWordTcs { get; set; } = new();
     public TaskCompletionSource<TranslationResult> TranslateBlockTcs { get; set; } = new();
+    public TaskCompletionSource BlockTranslationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public int TranslateWordCount { get; private set; }
     public int TranslateBlockCount { get; private set; }
 
@@ -292,6 +309,7 @@ public class FakeTranslationRouter : ITranslationRouter
     public Task<TranslationResult> TranslateBlockAsync(string blockText, string targetLang, CancellationToken ct = default)
     {
         TranslateBlockCount++;
+        BlockTranslationStarted.TrySetResult();
         return TranslateBlockTcs.Task;
     }
 

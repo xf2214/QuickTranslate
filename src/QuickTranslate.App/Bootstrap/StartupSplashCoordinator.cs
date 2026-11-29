@@ -1,4 +1,3 @@
-using System.IO;
 using System.Windows;
 using WpfApplication = System.Windows.Application;
 using Microsoft.Extensions.DependencyInjection;
@@ -8,6 +7,7 @@ using QuickTranslate.App.ViewModels;
 using QuickTranslate.App.Windows;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Options;
+using QuickTranslate.Infrastructure.Ocr;
 using QuickTranslate.Infrastructure.Services;
 
 namespace QuickTranslate.App.Bootstrap;
@@ -206,33 +206,14 @@ public static class StartupSplashCoordinator
 
     private static string ProbeOcrModel(IServiceProvider sp)
     {
-        try
-        {
-            var verifier = sp.GetService<ModelVersionVerifier>();
-            if (verifier != null && verifier.LoadedVersion != null)
-            {
-                if (verifier.AllSha256Matched)
-                {
-                    var recName = verifier.LoadedVersion.Rec?.Name ?? "PP-OCRv6";
-                    return $"{recName} · 已就绪";
-                }
-                return "Mock 回退可用";
-            }
-        }
-        catch { }
-        try
-        {
-            var candidates = new[]
-            {
-                Path.Combine(AppContext.BaseDirectory, "models", "det.onnx"),
-                Path.Combine(AppContext.BaseDirectory, "assets", "models", "det.onnx"),
-                Path.Combine(AppContext.BaseDirectory, "models", "rec.onnx"),
-                Path.Combine(AppContext.BaseDirectory, "assets", "models", "rec.onnx"),
-            };
-            bool exists = candidates.Any(File.Exists);
-            return exists ? "PP-OCRv6 Small · 已就绪" : "Mock 回退可用";
-        }
-        catch { return "Mock 回退可用"; }
+        var verifier = sp.GetService<ModelVersionVerifier>();
+        var engine = sp.GetService<IOcrEngine>();
+        if (engine?.IsAvailable == true)
+            return "PP-OCRv6 · 已就绪";
+        if ((verifier?.HasCompletedVerification == true && verifier.SelectedModelsDirectory == null) ||
+            (engine is PaddleOcrV6Engine { HasCompletedInitialization: true }))
+            return "OCR 模型不可用 · 请检查模型文件";
+        return "PP-OCRv6 · 正在初始化";
     }
 
     private static string ProbeTranslationApi(IServiceProvider sp)

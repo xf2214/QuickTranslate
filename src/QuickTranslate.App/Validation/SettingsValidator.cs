@@ -38,7 +38,7 @@ public static class SettingsValidator
         }
         catch (ArgumentException)
         {
-            return ValidationResult.Fail("自定义大模型 API 地址须为有效 HTTP(S) 地址，且不能包含用户名、密码或片段标识");
+            return ValidationResult.Fail("自定义大模型 API 地址须为有效 HTTP(S) 地址，且不能包含用户名、密码、凭据查询参数或片段标识");
         }
 
         return ValidationResult.Ok();

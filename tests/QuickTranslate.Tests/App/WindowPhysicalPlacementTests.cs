@@ -1,9 +1,11 @@
 using System.Threading;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Shapes;
 using QuickTranslate.App.Coordination;
 using QuickTranslate.App.Services;
 using QuickTranslate.App.Windows;
+using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Geometry;
 using QuickTranslate.Platform.UnmanagedMethods;
 using QuickTranslate.Platform.Win32;
@@ -49,6 +51,56 @@ public class WindowPhysicalPlacementTests
     {
         Assert.True(User32.GetWindowRect(hwnd, out RECT rect), "GetWindowRect failed");
         return rect;
+    }
+
+    [Fact]
+    public void ShowDragging_UsesDragStyleOnFirstShowAndPositionsInPhysicalPixels()
+    {
+        RunOnSta(() =>
+        {
+            var service = new WpfSelectionOverlayService(new DpiMapper());
+            ISelectionOverlayService overlay = service;
+            var monitor = new MonitorService().TryGetPrimary();
+            Assert.NotNull(monitor);
+            service.WarmupForMonitors(new[] { monitor });
+            try
+            {
+                var hwnd = service.Inspect()[monitor.Id].hwnd;
+                var field = typeof(WpfSelectionOverlayService).GetField("_windows",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                var windows = Assert.IsType<Dictionary<MonitorId, (SelectionOverlayWindow window, uint dpiX, uint dpiY)>>(field!.GetValue(service));
+                var window = windows[monitor.Id].window;
+                bool? draggingWhenShown = null;
+                window.IsVisibleChanged += (_, _) =>
+                {
+                    if (window.IsVisible) draggingWhenShown = window.IsDragging;
+                };
+                var box = new PhysicalRect(monitor.Bounds.X + 100, monitor.Bounds.Y + 100, 200, 60);
+
+                overlay.ShowDragging(box, monitor.Id, monitor.DpiX, monitor.DpiY);
+
+                Assert.True(draggingWhenShown);
+                Assert.False(window.IsPreviewMode);
+                Assert.Null(Assert.IsType<Rectangle>(window.FindName("ScanLine")).CacheMode);
+                var physical = GetRect(hwnd);
+                var padX = QuickTranslate.Core.Geometry.DpiScale.Px(2, monitor.DpiX);
+                var padY = QuickTranslate.Core.Geometry.DpiScale.Px(2, monitor.DpiY);
+                Assert.Equal(box.Left - padX, physical.Left);
+                Assert.Equal(box.Top - padY, physical.Top);
+                Assert.Equal(box.Right + padX, physical.Right);
+                Assert.Equal(box.Bottom + padY, physical.Bottom);
+                var style = WindowStyleHelper.GetExtendedStyle(hwnd).ToInt64();
+                Assert.NotEqual(0L, style & 0x08000000L);
+
+                overlay.Show(box, monitor.Id, monitor.DpiX, monitor.DpiY);
+                Assert.False(window.IsDragging);
+                Assert.NotNull(Assert.IsType<Rectangle>(window.FindName("ScanLine")).CacheMode);
+            }
+            finally
+            {
+                service.PruneExcept(Array.Empty<MonitorId>());
+            }
+        });
     }
 
     [Theory]

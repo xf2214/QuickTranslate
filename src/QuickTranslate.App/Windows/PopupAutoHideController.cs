@@ -40,6 +40,7 @@ internal sealed class PopupAutoHideController
     private bool _isVisible;
     private bool _isHovered;
     private bool _interacted;
+    private bool _suspended;
 
     public PopupAutoHideController(IPopupAutoHideTimer timer)
     {
@@ -52,13 +53,12 @@ internal sealed class PopupAutoHideController
     internal bool IsHovered => _isHovered;
 
     /// <summary>窗口变为可见：重置交互/悬停标记并重武装完整计时。</summary>
-    public void OnShown()
+    public void OnShown(bool isMouseOver = false)
     {
         _isVisible = true;
         _interacted = false;
-        _isHovered = false;
-        _timer.Stop();
-        _timer.Start();
+        _isHovered = isMouseOver;
+        RefreshTimer();
     }
 
     /// <summary>窗口隐藏（含淡出完成后的 Hide）：停表并重置，下次显示干净重来。</summary>
@@ -95,8 +95,7 @@ internal sealed class PopupAutoHideController
         }
 
         _isHovered = false;
-        _timer.Stop();
-        _timer.Start();
+        RefreshTimer();
     }
 
     /// <summary>用户点击交互（复制/朗读/关闭等）：转为常驻，永久停表。</summary>
@@ -106,5 +105,22 @@ internal sealed class PopupAutoHideController
         // 后续 MouseLeave 必须不再重武装，由 _interacted 守卫。
         _interacted = true;
         _timer.Stop();
+    }
+
+    public void SetSuspended(bool suspended)
+    {
+        if (_suspended == suspended)
+            return;
+
+        _suspended = suspended;
+        if (_isVisible)
+            RefreshTimer();
+    }
+
+    private void RefreshTimer()
+    {
+        _timer.Stop();
+        if (!_suspended && !_isHovered && !_interacted)
+            _timer.Start();
     }
 }

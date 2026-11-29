@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.IO;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -13,7 +14,10 @@ using QuickTranslate.Core.Ocr;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Core.Selection;
 using QuickTranslate.Core.Translation;
+using QuickTranslate.Infrastructure.AppData;
 using QuickTranslate.Infrastructure.Cache;
+using QuickTranslate.Infrastructure.Coordination;
+using QuickTranslate.Infrastructure.Ocr;
 
 namespace QuickTranslate.Benchmarks;
 
@@ -35,7 +39,7 @@ public class BenchmarksRunner
         metrics.AddRange(MeasureIdleMetrics());
         metrics.Add(MeasureWordSelector());
         metrics.Add(MeasureBlockSelector());
-        metrics.Add(MeasureHotkeyToOverlay());
+        metrics.AddRange(MeasureHotkeyToOverlay());
         metrics.AddRange(MeasureSqliteCache());
         metrics.Add(MeasureCancelLatency());
 
@@ -306,7 +310,7 @@ public class BenchmarksRunner
         public MonitorId MonitorFromWindow(IntPtr hwnd) => PrimaryInfo.Id;
     }
 
-    private class BenchFakeScreenCapture : IScreenCapture
+    private class BenchFakeScreenCapture(Bitmap? scene = null) : IScreenCapture
     {
         public Task<ScreenFrame> CaptureAroundAsync(PhysicalPoint anchor, PhysicalSize size, CancellationToken ct = default)
         {
@@ -314,7 +318,14 @@ public class BenchmarksRunner
                 Math.Max(0, anchor.X - size.Width / 2),
                 Math.Max(0, anchor.Y - size.Height / 2),
                 size.Width, size.Height);
-            var bmp = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
+            if (scene is not null)
+            {
+                region = new PhysicalRect(region.X, region.Y,
+                    Math.Min(region.Width, scene.Width - region.X),
+                    Math.Min(region.Height, scene.Height - region.Y));
+            }
+            var bmp = scene?.Clone(new Rectangle(region.X, region.Y, region.Width, region.Height), PixelFormat.Format32bppArgb)
+                ?? new Bitmap(region.Width, region.Height, PixelFormat.Format32bppArgb);
             return Task.FromResult(new ScreenFrame(bmp, region, new MonitorId(new IntPtr(1), @"\\.\DISPLAY1")));
         }
 
@@ -346,14 +357,10 @@ public class BenchmarksRunner
 
     private class BenchOverlayTracker : ISelectionOverlayService
     {
-        public int ShowCount { get; private set; }
-        public event Action? OnShow;
+        public event Action<bool, PhysicalRect>? OnShow;
 
         public void Show(PhysicalRect physicalBox, MonitorId monitorId, uint dpiX = 96, uint dpiY = 96, bool preview = false)
-        {
-            ShowCount++;
-            OnShow?.Invoke();
-        }
+            => OnShow?.Invoke(preview, physicalBox);
 
         public void Update(PhysicalRect physicalBox, MonitorId monitorId, uint dpiX = 96, uint dpiY = 96) { }
         public void Hide(MonitorId monitorId) { }
@@ -362,13 +369,21 @@ public class BenchmarksRunner
             => new Dictionary<MonitorId, (IntPtr, DipRect)>();
     }
 
-    private class BenchFakeWordPopupService : IWordPopupService
+    private class BenchFakeWordPopupService(Action? onError = null) : IWordPopupService
     {
         public int ShowCount { get; private set; }
         public void Show(SelectionResult selection, TranslationResult translation, MonitorId monitorId, PhysicalRect anchorBox, uint dpiX = 96, uint dpiY = 96) => ShowCount++;
-        public void ShowError(MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY, string shortMessage, Guid operationId) { }
+        public void ShowError(MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY, string shortMessage, Guid operationId) => onError?.Invoke();
         public void Hide() { }
         public void HideAll() { }
+    }
+
+    private sealed class BenchBlockPopupService(Action onError) : IBlockPopupService
+    {
+        public void HideAll() { }
+        public void Show(BlockSelectionResult blockSelection, TranslationResult translation, MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY) { }
+        public void ShowError(MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY, string shortMessage, Guid operationId) => onError();
+        public void MarkStreamCompleted() { }
     }
 
     private class BenchFakeTranslationRouter : ITranslationRouter
@@ -417,65 +432,131 @@ public class BenchmarksRunner
         public void Fire(HotkeyEventType t) => HotkeyFired?.Invoke(this, new HotkeyEvent(t, DateTimeOffset.Now));
     }
 
-    private BenchmarkMetric MeasureHotkeyToOverlay()
+    private IReadOnlyList<BenchmarkMetric> MeasureHotkeyToOverlay()
     {
-        int warmupCount = 5;
-        int runCount = _fastMode ? 5 : 20;
-        var samples = new List<double>();
-
-        for (int i = 0; i < warmupCount + runCount; i++)
+        const int warmupCount = 5;
+        int requested = _fastMode ? 5 : 20;
+        var wordPreview = new List<double>();
+        var wordSelection = new List<double>();
+        var blockSelection = new List<double>();
+        var settings = Options.Create(new AppSettings
         {
-            var appLifecycle = new BenchFakeAppLifecycle();
+            TargetLanguage = "zh-CN",
+            UseHardwareAcceleration = false,
+            EnableSelectedTextProbe = false
+        });
+        using var ocr = new PaddleOcrV6Engine(settings, new BenchModelAssets(_repoRoot), NullLogger<PaddleOcrV6Engine>.Instance);
+        ocr.WarmUpAsync().GetAwaiter().GetResult();
+        int attempted = ocr.IsAvailable ? requested : 0;
+        string notes = ocr.IsAvailable
+            ? "PP-OCRv6 CPU, in-memory screen fixture and overlay callback, excludes OS hook and WPF rendering"
+            : "Skipped because verified PP-OCRv6 models are unavailable";
+
+        if (ocr.IsAvailable)
+        {
+            MeasureOverlaySamples(HotkeyEventType.Word, ocr, settings, warmupCount, attempted, wordSelection, wordPreview);
+            MeasureOverlaySamples(HotkeyEventType.Block, ocr, settings, warmupCount, attempted, blockSelection);
+        }
+
+        return
+        [
+            SummarizeOverlayLatency("WordHotkeyToPreview", wordPreview, attempted, notes),
+            SummarizeOverlayLatency("WordHotkeyToSelection", wordSelection, attempted, notes),
+            SummarizeOverlayLatency("BlockHotkeyToSelection", blockSelection, attempted, notes)
+        ];
+    }
+
+    private static void MeasureOverlaySamples(
+        HotkeyEventType type, IOcrEngine ocr, IOptions<AppSettings> settings,
+        int warmupCount, int attempts, List<double> selections, List<double>? previews = null)
+    {
+        for (int i = 0; i < warmupCount + attempts; i++)
+        {
             var broker = new BenchFakeHotkeyBroker();
             var cursor = new BenchFakeCursorService();
             var monitors = new BenchFakeMonitorService();
-            var capture = new BenchFakeScreenCapture();
-            var ocr = new BenchFakeOcrEngine();
-            var wordSelector = new WordSelector(new DefaultWordBoxResolver());
+            using var scene = DrawOverlayFixture(cursor.FixedPos, i);
+            var capture = new BenchFakeScreenCapture(scene);
+            var probe = new OverlayLatencyProbe(cursor.FixedPos);
             var overlay = new BenchOverlayTracker();
+            overlay.OnShow += probe.Observe;
             var translator = new BenchFakeTranslationRouter();
-            var popup = new BenchFakeWordPopupService();
-            var settings = Options.Create(new AppSettings { TargetLanguage = "zh-CN" });
-            var logger = NullLogger<WordInteractionCoordinator>.Instance;
+            var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-            var coord = new WordInteractionCoordinator(
-                appLifecycle, broker, cursor, monitors, capture, ocr, wordSelector, overlay, translator, popup, settings, logger);
+            var word = type == HotkeyEventType.Word
+                ? new WordInteractionCoordinator(new BenchFakeAppLifecycle(), broker, cursor, monitors, capture,
+                    ocr, new WordSelector(new DefaultWordBoxResolver()), overlay, translator,
+                    new BenchFakeWordPopupService(() => failed.TrySetResult()), settings,
+                    NullLogger<WordInteractionCoordinator>.Instance)
+                : null;
+            using var block = type == HotkeyEventType.Block
+                ? new BlockInteractionCoordinator(cursor, monitors,
+                    new BlockRetryCoordinator(capture, ocr, new DefaultBlockSelector(), monitors, settings),
+                    overlay, new BenchBlockPopupService(() => failed.TrySetResult()), translator,
+                    settings, NullLogger<BlockInteractionCoordinator>.Instance, new BenchEscHook())
+                : null;
+            if (block is not null) broker.HotkeyFired += (_, _) => block.RunBlockPipeline();
 
-            int showCountBefore = overlay.ShowCount;
-            bool isMeasurement = i >= warmupCount;
-            var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-            overlay.OnShow += () => tcs.TrySetResult(overlay.ShowCount);
-
-            var sw = Stopwatch.StartNew();
-            broker.Fire(HotkeyEventType.Word);
-
-            bool completed = tcs.Task.Wait(5000);
-            sw.Stop();
-
-            if (completed && isMeasurement)
+            int completed;
+            try
             {
-                samples.Add(sw.Elapsed.TotalMilliseconds);
+                probe.Start();
+                broker.Fire(type);
+                completed = Task.WaitAny([probe.FinalSelection, failed.Task], probe.RemainingTime);
             }
+            finally
+            {
+                word?.CancelAll(returnIdle: true);
+            }
+            if (i < warmupCount) continue;
 
-            coord.CancelAll(true);
+            if (completed == 0) selections.Add(probe.FinalSelection.Result);
+            if (probe.Preview.IsCompletedSuccessfully) previews?.Add(probe.Preview.Result);
         }
+    }
 
-        if (samples.Count == 0)
-        {
-            samples.Add(0);
-        }
-
+    internal static BenchmarkMetric SummarizeOverlayLatency(string name, List<double> samples, int attempts, string notes)
+    {
         return new BenchmarkMetric
         {
-            Name = "HotkeyToOverlay",
+            Name = name,
             Unit = "ms",
-            P50 = Percentile(samples, 50),
-            P95 = Percentile(samples, 95),
+            P50 = samples.Count == 0 ? null : Percentile(samples, 50),
+            P95 = samples.Count == 0 ? null : Percentile(samples, 95),
             SampleCount = samples.Count,
-            Notes = $"WordInteractionCoordinator pipeline, Hotkey→first Overlay.Show (即时反馈路径：选区覆盖层/扫描动画在 OCR 前展示，不含 OCR/翻译耗时), {warmupCount} warmup + {runCount} measured",
+            AttemptCount = attempts,
+            Notes = notes,
             Samples = samples
         };
+    }
+
+    private static Bitmap DrawOverlayFixture(PhysicalPoint anchor, int sample)
+    {
+        var scene = new Bitmap(1920, 1080, PixelFormat.Format32bppArgb);
+        using var graphics = Graphics.FromImage(scene);
+        using var font = new Font("Segoe UI", 18 + sample % 5, FontStyle.Regular, GraphicsUnit.Pixel);
+        bool dark = sample % 2 != 0;
+        graphics.Clear(dark ? Color.FromArgb(32, 33, 36) : Color.White);
+        graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        var ink = dark ? Brushes.White : Brushes.Black;
+        int x = anchor.X - 20;
+        int y = anchor.Y - (int)font.Size / 2;
+        graphics.DrawString($"Screen sample {sample} uses the same local model.", font, ink, x, y);
+        graphics.DrawString("This paragraph is used to measure text selection.", font, ink, x, y + 29);
+        graphics.DrawString("It appears in both light and dark backgrounds.", font, ink, x, y + 58);
+        return scene;
+    }
+
+    private sealed class BenchModelAssets(string repoRoot) : IAppDataProvider
+    {
+        public string GetAppDataDirectory() => Path.Combine(repoRoot, "assets");
+        public string GetLogDirectory() => throw new NotSupportedException();
+    }
+
+    private sealed class BenchEscHook : IEscHook
+    {
+        public event EventHandler? EscPressed { add { } remove { } }
+        public void RaiseEscPressed() { }
     }
 
     private List<BenchmarkMetric> MeasureSqliteCache()

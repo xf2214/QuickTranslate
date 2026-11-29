@@ -18,6 +18,10 @@ public interface IOcrEngine
     Task<OcrLayoutResult> RecognizeAsync(ScreenFrame frame, PhysicalRect? focusBand, CancellationToken ct = default, bool forceCpu = false)
         => RecognizeAsync(frame, ct, forceCpu);
 
+    /// <summary>Recognizes all text in a user-drawn rectangle.</summary>
+    Task<OcrLayoutResult> RecognizeSelectionAsync(ScreenFrame frame, CancellationToken ct = default)
+        => RecognizeAsync(frame, ct);
+
     Task WarmUpAsync(CancellationToken ct = default);
     event EventHandler? SessionCreated;
 }

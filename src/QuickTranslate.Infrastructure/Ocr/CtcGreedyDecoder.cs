@@ -1,3 +1,4 @@
+using System.Numerics;
 using Microsoft.ML.OnnxRuntime.Tensors;
 
 namespace QuickTranslate.Infrastructure.Ocr;
@@ -79,30 +80,55 @@ internal static class CtcGreedyDecoder
 
         for (int t = 0; t < T; t++)
         {
-            int start = t * C;
-            int bestIdx = 0;
-            float bestVal = float.MinValue;
-            for (int c = 0; c < C; c++)
-            {
-                float v = probs[start + c];
-                if (v > bestVal) { bestVal = v; bestIdx = c; }
-            }
+            var row = probs.Slice(t * C, C);
+            int bestIdx = FindBestClass(row, out float bestVal);
 
             if (bestIdx != blankIdx && bestIdx != prevIdx)
             {
-                if (bestIdx >= 0 && bestIdx < dict.Length)
-                {
-                    sb.Append(dict[bestIdx]);
-                    float p = normalized ? bestVal : SoftmaxAt(probs, start, C, bestIdx);
-                    confSum += p;
-                    confCount++;
-                }
+                sb.Append(dict[bestIdx]);
+                confSum += normalized ? bestVal : SoftmaxAtMaximum(row, bestVal);
+                confCount++;
             }
             prevIdx = bestIdx;
         }
 
         float confidence = confCount > 0 ? (float)(confSum / confCount) : 0f;
         return (sb.ToString().Trim(), confidence);
+    }
+
+    private static int FindBestClass(ReadOnlySpan<float> row, out float bestValue)
+    {
+        bestValue = float.MinValue;
+        int bestIndex = 0;
+        int start = 0;
+        while (start < row.Length)
+        {
+            int end = row.Length;
+            if (Vector.IsHardwareAccelerated && row.Length - start >= Vector<float>.Count)
+            {
+                end = start + Vector<float>.Count;
+                var values = new Vector<float>(row.Slice(start));
+                if (!Vector.GreaterThanAny(values, new Vector<float>(bestValue)))
+                {
+                    start = end;
+                    continue;
+                }
+            }
+
+            // Only scan groups that may contain a new peak. Strict comparison
+            // preserves the first tied label and skips NaN in either path.
+            for (int i = start; i < end; i++)
+            {
+                if (row[i] > bestValue)
+                {
+                    bestValue = row[i];
+                    bestIndex = i;
+                }
+            }
+            start = end;
+        }
+
+        return bestIndex;
     }
 
     private static bool IsProbabilityRow(ReadOnlySpan<float> probs, int C)
@@ -113,18 +139,12 @@ internal static class CtcGreedyDecoder
         return Math.Abs(sum - 1.0) < 0.05;
     }
 
-    private static float SoftmaxAt(ReadOnlySpan<float> probs, int start, int C, int idx)
+    private static float SoftmaxAtMaximum(ReadOnlySpan<float> row, float maximum)
     {
-        // 行内减最大值防溢出；仅在输出未归一化（logits）时调用
-        float max = float.MinValue;
-        for (int c = 0; c < C; c++)
-        {
-            float v = probs[start + c];
-            if (v > max) max = v;
-        }
+        // The selected logit is the row maximum, so its shifted exponential is 1.
         double sumExp = 0;
-        for (int c = 0; c < C; c++) sumExp += Math.Exp(probs[start + c] - max);
-        return (float)(Math.Exp(probs[start + idx] - max) / sumExp);
+        foreach (float value in row)
+            sumExp += Math.Exp(value - maximum);
+        return (float)(1.0 / sumExp);
     }
-
 }

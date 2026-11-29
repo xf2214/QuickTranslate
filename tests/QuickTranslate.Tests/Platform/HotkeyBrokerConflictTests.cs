@@ -8,6 +8,40 @@ namespace QuickTranslate.Tests.Platform;
 public class HotkeyBrokerConflictTests
 {
     [Fact]
+    public void TryUpdateHotkeys_UnchangedCombinationsKeepTheirRegistration()
+    {
+        var service = new FakeGlobalHotkeyService();
+        using var broker = new DefaultHotkeyBroker(service, new FakeAppLifecycle(), NullLogger<DefaultHotkeyBroker>.Instance);
+        broker.RegisterDefaultsFromSettings(new AppSettings());
+        service.RegisterCalls.Clear();
+        service.UnregisterCalls.Clear();
+
+        var result = broker.TryUpdateHotkeys(new(HotkeyModifiers.Alt, KeyboardKey.D1), new(HotkeyModifiers.Alt, KeyboardKey.D2));
+
+        Assert.True(result.IsSuccess);
+        Assert.Empty(service.UnregisterCalls);
+        Assert.Empty(service.RegisterCalls);
+    }
+
+    [Fact]
+    public void TryUpdateHotkeys_FailedBlockRollbackDoesNotClaimAnUnavailableBinding()
+    {
+        var service = new FakeGlobalHotkeyService();
+        using var broker = new DefaultHotkeyBroker(service, new FakeAppLifecycle(), NullLogger<DefaultHotkeyBroker>.Instance);
+        var settings = new AppSettings();
+        broker.RegisterDefaultsFromSettings(settings);
+        service.UnregisterCalls.Clear();
+        service.RegisterReturns = false; // Both the replacement and the previous block key have been taken.
+
+        var result = broker.TryUpdateHotkeys(settings.WordHotkey, new(HotkeyModifiers.Ctrl, KeyboardKey.D4));
+
+        Assert.False(result.IsSuccess);
+        Assert.DoesNotContain(DefaultHotkeyBroker.WordId, service.UnregisterCalls);
+        Assert.False(broker.Probe(settings.BlockHotkey.Modifiers, settings.BlockHotkey.Key));
+        Assert.True(broker.Probe(settings.WordHotkey.Modifiers, settings.WordHotkey.Key));
+    }
+
+    [Fact]
     public void TryUpdateHotkeys_WordConflict_ReturnsFailAndRollsBack()
     {
         var fakeHotkey = new FakeGlobalHotkeyService();

@@ -117,6 +117,7 @@ public static class StartupDisplayProbe
         // 再清理已拔掉/失效监视器的缓存窗口。
         overlayService.WarmupForMonitors(monitors);
         overlayService.PruneExcept(monitors.Select(m => m.Id).ToList());
+        services.GetService<BlockInteractionCoordinator>()?.InvalidateRectangleMonitor();
 
         // 通知弹窗服务清理失效显示器的缓存与重置 DPI 认知
         var wordPopup = services.GetService<IWordPopupService>();

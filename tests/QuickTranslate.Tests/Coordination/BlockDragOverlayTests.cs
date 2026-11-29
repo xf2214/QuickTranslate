@@ -86,9 +86,7 @@ public class BlockDragOverlayTests
         var ocrResult = new OcrLayoutResult(new PhysicalRect(0,0,1200,720), lines, new OcrTimings(TimeSpan.Zero,TimeSpan.Zero,TimeSpan.Zero,TimeSpan.Zero,TimeSpan.Zero), DateTimeOffset.Now, 96,96,"Fake");
         var coord = CreateCoordinator(out var cursor, out var monitors, out var capture, out var ocr, out var selector, out var overlay, out var popup, out var translator, out var escHook, out var broker);
 
-        var frame = FrameFor(new PhysicalRect(0,0,1200,720));
         coord.SetDragStateForTest(ocrResult, new PhysicalPoint(50,110), lines[0].Box, new MonitorId(new IntPtr(1), @"\\.\DISPLAY1"), 96,96);
-        coord.SetDragFrameForTest(frame);
         coord.HandleHoldStartForTest(new PhysicalPoint(50,110));
 
         // During hold start preview is true
@@ -133,9 +131,7 @@ public class BlockDragOverlayTests
 
         var coord = CreateCoordinator(out var cursor, out var monitors, out var capture, out var ocr, out var selector, out var overlay, out var popup, out var translator, out var escHook, out var broker);
 
-        var initialFrame = FrameFor(new PhysicalRect(0,0,1200,720));
         coord.SetDragStateForTest(initialOcr, new PhysicalPoint(50,110), initialLines[0].Box, new MonitorId(new IntPtr(1), @"\\.\DISPLAY1"), 96,96);
-        coord.SetDragFrameForTest(initialFrame);
 
         // Queue expanded OCR for recognition after capture
         ocr.QueuedResults.Enqueue(expandedOcr);

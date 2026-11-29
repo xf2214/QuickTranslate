@@ -7,6 +7,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Options;
+using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Capture;
 using QuickTranslate.Core.Geometry;
 using QuickTranslate.Core.Options;
@@ -80,6 +81,144 @@ public class RealOcrRecognitionTests
         return new PaddleOcrV6Engine(settings, stubApp, logger);
     }
 
+    [Theory]
+    [InlineData(false, 62, 1030, 0, 0)]
+    [InlineData(true, 62, 1030, 0, 0)]
+    [InlineData(false, 840, 999, 2100, 0)]
+    [InlineData(true, 62, 1000, 0, 2100)]
+    public async Task RecognizeSelection_LargeRectanglePreservesSmallText(bool dark, int x, int y, int seamX, int seamY)
+    {
+        if (!ModelsPresent) return;
+
+        const int width = 3840;
+        const int height = 2160;
+        string[] lines =
+        [
+            "The signal remains stable after the system starts.",
+            "Small requests can reuse a recently loaded model.",
+            "The application applies settings before sending a request.",
+            "Latency includes detection, decoding and selection."
+        ];
+        using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(bitmap))
+        using (var font = new Font("Segoe UI", 16, FontStyle.Regular, GraphicsUnit.Pixel))
+        {
+            graphics.Clear(dark ? Color.FromArgb(31, 32, 35) : Color.White);
+            graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            var brush = dark ? Brushes.White : Brushes.Black;
+            if (seamX != 0 || seamY != 0)
+            {
+                // Force separate regions with a one-level color change that is invisible to text detection.
+                using var marker = new SolidBrush(dark ? Color.FromArgb(32, 33, 36) : Color.FromArgb(254, 254, 254));
+                graphics.FillRectangle(marker, 30, 30, 2, 2);
+                graphics.FillRectangle(marker, seamX == 0 ? x : seamX, seamY == 0 ? y + 120 : seamY, 2, 2);
+            }
+            for (int i = 0; i < lines.Length; i++)
+                graphics.DrawString(lines[i], font, brush, x, y + 25 * i);
+        }
+
+        var captureRegion = new PhysicalRect(-3840, 110, width, height);
+        using var frame = new ScreenFrame(bitmap, captureRegion, MonitorId.Empty);
+        using var engine = CreateEngine();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        if (seamX != 0 || seamY != 0)
+        {
+            var regions = SelectionDetectionRegions.Plan(bitmap, cts.Token);
+            Assert.True(regions.Count > 1);
+            if (seamX != 0)
+                Assert.True(regions.Select(region => region.X).Distinct().Count() > 1);
+            else
+                Assert.True(regions.Select(region => region.Y).Distinct().Count() > 1);
+        }
+        var result = await ((IOcrEngine)engine).RecognizeSelectionAsync(frame, cts.Token);
+
+        _out.WriteLine(string.Join("\n", result.Lines.Select(line => line.Text)));
+        Assert.Equal(lines.Length, result.LineCount);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var line = result.Lines[i];
+            Assert.Equal(lines[i], line.Text);
+            Assert.InRange(line.Box.X - captureRegion.X, x - 12, x + 12);
+            Assert.InRange(line.Box.Y - captureRegion.Y, y + 25 * i - 8, y + 25 * i + 12);
+        }
+    }
+
+    [Fact]
+    public async Task RecognizeSelection_MixedWidthRowsPreserveTextAndReadingOrder()
+    {
+        if (!ModelsPresent) return;
+
+        var lines = Enumerable.Range(0, 16).Select(i => i % 4 == 0
+            ? "The desktop application applies the saved configuration before it begins to translate the selected paragraph."
+            : "A short line follows.").ToArray();
+        using var engine = CreateEngine();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        using var referenceFrame = MakeFixture();
+        using var selectionFrame = MakeFixture();
+
+        var reference = await engine.RecognizeAsync(referenceFrame, cts.Token);
+        var selected = await engine.RecognizeSelectionAsync(selectionFrame, cts.Token);
+
+        Assert.Equal(lines.Length, reference.LineCount);
+        Assert.Equal(lines.Length, selected.LineCount);
+        Assert.Equal(reference.Lines.Select(line => line.Text), selected.Lines.Select(line => line.Text));
+        Assert.Equal(reference.Lines.Select(line => line.Box), selected.Lines.Select(line => line.Box));
+
+        ScreenFrame MakeFixture()
+        {
+            var bitmap = new Bitmap(1200, 720, PixelFormat.Format32bppArgb);
+            using var graphics = Graphics.FromImage(bitmap);
+            using var font = new Font("Segoe UI", 16, FontStyle.Regular, GraphicsUnit.Pixel);
+            graphics.Clear(Color.White);
+            graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            for (int i = 0; i < lines.Length; i++)
+                graphics.DrawString(lines[i], font, Brushes.Black, 62, 160 + 25 * i);
+            return new ScreenFrame(bitmap, new PhysicalRect(0, 0, 1200, 720), MonitorId.Empty);
+        }
+    }
+
+    [Theory]
+    [InlineData(2048, false)]
+    [InlineData(2048, true)]
+    [InlineData(2049, false)]
+    [InlineData(2049, true)]
+    public async Task RecognizeSelection_NearTwoKilopixelsPreservesSmallTextOnGradient(int width, bool dark)
+    {
+        if (!ModelsPresent) return;
+
+        const int height = 1536;
+        const int startY = (height - 25 * 4) / 2;
+        string[] lines =
+        [
+            "The signal remains stable after the system starts.",
+            "Small requests can reuse a recently loaded model.",
+            "The application applies settings before sending a request.",
+            "Latency includes detection, decoding and selection."
+        ];
+        var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using var frame = new ScreenFrame(bitmap, new PhysicalRect(0, 0, width, height), MonitorId.Empty);
+        using (var graphics = Graphics.FromImage(bitmap))
+        using (var font = new Font("Segoe UI", 16, FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var background = new System.Drawing.Drawing2D.LinearGradientBrush(
+            new Rectangle(0, 0, width, height),
+            dark ? Color.FromArgb(28, 29, 32) : Color.FromArgb(250, 251, 254),
+            dark ? Color.FromArgb(56, 58, 61) : Color.FromArgb(219, 224, 232),
+            System.Drawing.Drawing2D.LinearGradientMode.ForwardDiagonal))
+        {
+            graphics.FillRectangle(background, 0, 0, width, height);
+            graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            var ink = dark ? Brushes.White : Brushes.Black;
+            for (int i = 0; i < lines.Length; i++)
+                graphics.DrawString(lines[i], font, ink, 62, startY + 25 * i);
+        }
+
+        using var engine = CreateEngine();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var result = await engine.RecognizeSelectionAsync(frame, cts.Token);
+
+        Assert.Equal(lines, result.Lines.Select(line => line.Text));
+    }
+
     /// <summary>用 GDI+ 渲染一行已知文本，模拟屏幕截图；dark=true 模拟暗色主题（白字黑底）。</summary>
     private static ScreenFrame RenderLineFrame(string text, int fontPx = 32, int pad = 20, bool dark = false)
     {
@@ -140,10 +279,10 @@ public class RealOcrRecognitionTests
         }
 
         using var engine = CreateEngine();
-        Assert.True(engine.IsAvailable, "engine should be available");
 
         using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         await engine.WarmUpAsync(cts.Token);
+        Assert.True(engine.IsAvailable, "engine should be available after warming up");
 
         using var frame = RenderLineFrame(text);
         var result = await engine.RecognizeAsync(frame, cts.Token);

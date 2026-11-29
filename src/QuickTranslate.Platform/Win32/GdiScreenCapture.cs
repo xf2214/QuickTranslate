@@ -1,5 +1,7 @@
+using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Capture;
 using QuickTranslate.Core.Geometry;
@@ -22,20 +24,7 @@ public sealed class GdiScreenCapture : IScreenCapture
     {
         ct.ThrowIfCancellationRequested();
 
-        var monitors = _monitorService.EnumerateMonitors();
-        var monitor = _monitorService.TryGetMonitorFromPoint(anchor);
-
-        if (monitor == null)
-        {
-            // anchor 点落入虚拟桌面死角时，优先用粗估矩形与各监视器的最大重叠进行匹配，避免错误退回主屏
-            var roughRegion = new PhysicalRect(anchor.X - size.Width / 2, anchor.Y - size.Height / 2, size.Width, size.Height);
-            monitor = FindBestOverlappingMonitor(roughRegion, monitors)
-                      ?? _monitorService.TryGetPrimary()
-                      ?? monitors.FirstOrDefault();
-        }
-
-        if (monitor == null)
-            throw new InvalidOperationException("No monitors available.");
+        var monitor = ResolveAnchorMonitor(anchor, size);
 
         // 对截屏物理尺寸做屏幕边界 clamp，防止 4K 200% DPI 下申请 2400x2400 等超大位图
         int maxW = Math.Max(1, monitor.Bounds.Width);
@@ -49,6 +38,20 @@ public sealed class GdiScreenCapture : IScreenCapture
         region = ClampRegionToBounds(region, monitor.Bounds);
 
         return Task.Run(() => CaptureGdiInternal(region, monitor, ct), ct);
+    }
+
+    internal MonitorInfo ResolveAnchorMonitor(PhysicalPoint anchor, PhysicalSize size)
+    {
+        var monitor = _monitorService.TryGetMonitorFromPoint(anchor);
+        if (monitor != null) return monitor;
+
+        // 仅在锚点落入虚拟桌面死角时枚举显示器，按截图与各屏的重叠面积回退。
+        var monitors = _monitorService.EnumerateMonitors();
+        var roughRegion = new PhysicalRect(anchor.X - size.Width / 2, anchor.Y - size.Height / 2, size.Width, size.Height);
+        return FindBestOverlappingMonitor(roughRegion, monitors)
+               ?? _monitorService.TryGetPrimary()
+               ?? monitors.FirstOrDefault()
+               ?? throw new InvalidOperationException("No monitors available.");
     }
 
     public Task<ScreenFrame> CaptureRectAsync(PhysicalRect region, MonitorId? monitorHint = null, CancellationToken ct = default)
@@ -183,14 +186,7 @@ public sealed class GdiScreenCapture : IScreenCapture
 
             oldBitmap = Gdi32.SelectObject(hdcMem, hBitmap);
 
-            bool bltOk = Gdi32.BitBlt(hdcMem, 0, 0, region.Width, region.Height, hdcScreen, region.X, region.Y, Gdi32.SRCCOPY);
-
-            if (!bltOk)
-            {
-                bool printOk = User32.PrintWindow(hDesktop, hdcMem, 0);
-                if (!printOk)
-                    throw new InvalidOperationException("Both BitBlt and PrintWindow failed.");
-            }
+            CopyRegion(hdcMem, hdcScreen, region);
 
             Gdi32.SelectObject(hdcMem, oldBitmap);
             oldBitmap = IntPtr.Zero;
@@ -231,6 +227,16 @@ public sealed class GdiScreenCapture : IScreenCapture
 
             if (hdcScreen != IntPtr.Zero)
                 User32.ReleaseDC(hDesktop, hdcScreen);
+        }
+    }
+
+    internal static void CopyRegion(IntPtr destination, IntPtr source, PhysicalRect region)
+    {
+        if (!Gdi32.BitBlt(destination, 0, 0, region.Width, region.Height, source, region.X, region.Y, Gdi32.SRCCOPY))
+        {
+            int error = Marshal.GetLastPInvokeError();
+            throw new InvalidOperationException($"BitBlt failed to copy the capture region (Win32 error {error}).",
+                new Win32Exception(error));
         }
     }
 }

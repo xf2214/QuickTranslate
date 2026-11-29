@@ -1,4 +1,8 @@
+using System.Windows.Interop;
 using QuickTranslate.App.Windows;
+using QuickTranslate.Core.Geometry;
+using QuickTranslate.Platform.UnmanagedMethods;
+using QuickTranslate.Platform.Win32;
 using Xunit;
 
 namespace QuickTranslate.Tests.App;
@@ -126,5 +130,90 @@ public class PopupAutoHideControllerTests
         timer.Reset();
         sut.OnMouseLeave();
         Assert.Equal(1, timer.StartCount);
+    }
+
+    [Fact]
+    public void StreamingContent_DisablesAutoHideUntilCompletion()
+    {
+        var timer = new RecordingTimer();
+        var sut = new PopupAutoHideController(timer);
+        sut.SetSuspended(true);
+        sut.OnShown();
+        sut.OnMouseEnter();
+        sut.OnMouseLeave();
+
+        Assert.Equal(0, timer.StartCount);
+
+        sut.SetSuspended(false);
+
+        Assert.Equal(1, timer.StartCount);
+    }
+
+    [Fact]
+    public void ReusedWindow_UpdatedContentStartsNewCountdownUnlessHovered()
+    {
+        var timer = new RecordingTimer();
+        var sut = new PopupAutoHideController(timer);
+        sut.OnShown();
+        sut.OnUserInteraction();
+        timer.Reset();
+
+        sut.OnShown(isMouseOver: true);
+
+        Assert.False(sut.IsInteracted);
+        Assert.Equal(0, timer.StartCount);
+        sut.OnMouseLeave();
+        Assert.Equal(1, timer.StartCount);
+    }
+
+    [Fact]
+    public void OutsideClick_RespectsSettingAndUsesPhysicalWindowBounds()
+    {
+        Exception? error = null;
+        var thread = new Thread(() =>
+        {
+            var window = new System.Windows.Window
+            {
+                Width = 200,
+                Height = 100,
+                ShowActivated = false,
+                ShowInTaskbar = false,
+                Opacity = 0
+            };
+            try
+            {
+                var pointer = new RecordingPointer();
+                var enabled = false;
+                PopupAutoHide.DismissOnOutsideClick(window, pointer, () => enabled);
+                window.Show();
+                Assert.True(User32.GetWindowRect(new WindowInteropHelper(window).Handle, out var bounds));
+                var inside = new PhysicalPoint(bounds.Left + 20, bounds.Top + 20);
+                var outside = new PhysicalPoint(bounds.Right + 10, bounds.Top);
+
+                pointer.Press(outside);
+                Assert.True(window.IsVisible);
+
+                enabled = true;
+                pointer.Press(inside);
+                Assert.True(window.IsVisible);
+
+                pointer.Press(outside);
+                Assert.False(window.IsVisible);
+                Assert.False(pointer.HasObservers);
+            }
+            catch (Exception ex) { error = ex; }
+            finally { window.Close(); }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(10)), "Popup outside-click test did not finish.");
+        Assert.Null(error);
+    }
+
+    private sealed class RecordingPointer : IPointerPressSource
+    {
+        public event Action<PhysicalPoint>? PointerPressed;
+        public bool HasObservers => PointerPressed != null;
+        public void Press(PhysicalPoint point) => PointerPressed?.Invoke(point);
     }
 }

@@ -100,6 +100,7 @@ public class WordCapturePreviewTests
         // Word 模式每次识别（含触边重抓）都必须携带焦点带：光标 ±1.5 估值行高
         // （20px → ±30px），带外行不跑 rec（扩抓后行多时避免无效识别）。
         Assert.NotEmpty(ocr.FocusBands);
+        Assert.Equal(0, cursor.MonitorLookupCount);
         Assert.All(ocr.FocusBands, band =>
         {
             Assert.NotNull(band);
@@ -309,6 +310,35 @@ public class WordCapturePreviewTests
 
         Assert.Equal(AppState.Displaying, coord.State);
         Assert.Equal(1, overlay.SelectionShowCount);
+    }
+
+    [Fact]
+    public void EmptyRetry_KeepsFirstWordAndClampsToItsCaptureRegion()
+    {
+        var coordinator = CoordinatorTestHelpers.CreateCoordinator(
+            out _, out var broker, out _, out _,
+            out var capture, out var ocr, out var selector,
+            out var overlay, out var translator, out var popup);
+        var first = new PhysicalRect(0, 50, 186, 100);
+        var larger = new PhysicalRect(-93, 50, 372, 100);
+        capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(first, Mid));
+        capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(larger, Mid));
+        ocr.QueuedResults.Enqueue(CreateOcrResult(first));
+        ocr.QueuedResults.Enqueue(CreateOcrResult(larger));
+        selector.SelectFunc = (layout, _, _) => layout.CaptureRegion == first
+            ? new SelectionResult("first", "first word", new PhysicalRect(-5, 90, 35, 20),
+                SelectionKind.Word, 0.95f, Guid.NewGuid())
+            : new SelectionResult(null, null, default, SelectionKind.Word, null, Guid.NewGuid(), NoTextFound: true);
+        translator.TranslateWordTcs.SetResult(FakeTranslationRouter.CreateResult("first", "zh-CN") with { FromCache = true });
+
+        broker.RaiseHotkeyFired(HotkeyEventType.Word);
+
+        Assert.Equal(2, ocr.RecognizeCount);
+        Assert.Equal(0, popup.ShowErrorCount);
+        var selection = Assert.Single(overlay.ShowCalls.Where(call => !call.Preview));
+        Assert.Equal(new PhysicalRect(0, 90, 30, 20), selection.Box);
+        Assert.Equal("first", Assert.Single(popup.ShowCalls).Sel.Text);
+        coordinator.CancelAll(returnIdle: true);
     }
 
     [Fact]

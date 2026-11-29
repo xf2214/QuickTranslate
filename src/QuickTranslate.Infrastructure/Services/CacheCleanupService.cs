@@ -150,9 +150,13 @@ public class CacheCleanupService : ICacheCleanupService
                     await _l2Cache.ClearAllAsync(ct).ConfigureAwait(false);
                     l2Cleared = true;
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Failed to clear L2 cache");
+                    _logger.LogWarning("Failed to clear L2 cache [ErrorCode=CACHE_L2_CLEAR] [ExceptionType={Type}]", ex.GetType().Name);
                 }
             }
 
