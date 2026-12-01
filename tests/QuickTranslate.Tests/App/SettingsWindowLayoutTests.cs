@@ -8,12 +8,77 @@ using QuickTranslate.App.Windows;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Common;
 using QuickTranslate.Core.Options;
+using QuickTranslate.Infrastructure.Logging;
 using Xunit;
 
 namespace QuickTranslate.Tests.App;
 
 public class SettingsWindowLayoutTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task CancelledDebugLoggingEditDoesNotChangeRunTime(bool committed) => RunOnSta(() =>
+    {
+        var oldLevel = LoggingSwitch.IsDebugEnabled;
+        var settings = new AppSettings { DebugLogging = committed };
+        var manager = Substitute.For<ISettingsManager>();
+        var window = new SettingsWindow(manager, Substitute.For<IHotkeyBroker>(),
+            Substitute.For<IStartupRegistrar>(), Options.Create(settings));
+        try
+        {
+            LoggingSwitch.SetDebugEnabled(committed);
+            window.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+            ((CheckBox)window.FindName("DebugLoggingBox")).IsChecked = !committed;
+            ((Button)window.FindName("CancelButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            Assert.Equal(committed, settings.DebugLogging);
+            Assert.Equal(committed, LoggingSwitch.IsDebugEnabled);
+            _ = manager.DidNotReceiveWithAnyArgs().SaveAsync(default!);
+        }
+        finally
+        {
+            window.Close();
+            LoggingSwitch.SetDebugEnabled(oldLevel);
+        }
+    });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task DebugLoggingChangesOnlyOnSuccessfulSave(bool writeSucceeds) => RunOnSta(() =>
+    {
+        var oldLevel = LoggingSwitch.IsDebugEnabled;
+        var settings = new AppSettings();
+        var manager = Substitute.For<ISettingsManager>();
+        var broker = Substitute.For<IHotkeyBroker>();
+        broker.Probe(Arg.Any<HotkeyModifiers>(), Arg.Any<KeyboardKey>()).Returns(true);
+        broker.TryUpdateHotkeys(Arg.Any<HotkeyCombo>(), Arg.Any<HotkeyCombo>()).Returns(Result.Ok());
+        bool? debugWhileSaving = null;
+        manager.SaveAsync(Arg.Is<AppSettings>(s => s.DebugLogging)).Returns(_ =>
+        {
+            debugWhileSaving = LoggingSwitch.IsDebugEnabled;
+            return writeSucceeds ? Task.CompletedTask : Task.FromException(new System.IO.IOException("write failed"));
+        });
+        var window = new SettingsWindow(manager, broker, Substitute.For<IStartupRegistrar>(), Options.Create(settings));
+        try
+        {
+            LoggingSwitch.SetDebugEnabled(false);
+            window.RaiseEvent(new RoutedEventArgs(FrameworkElement.LoadedEvent));
+            ((CheckBox)window.FindName("DebugLoggingBox")).IsChecked = true;
+            ((Button)window.FindName("SaveButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            Assert.False(debugWhileSaving);
+            Assert.Equal(writeSucceeds, settings.DebugLogging);
+            Assert.Equal(writeSucceeds, LoggingSwitch.IsDebugEnabled);
+        }
+        finally
+        {
+            window.Close();
+            LoggingSwitch.SetDebugEnabled(oldLevel);
+        }
+    });
+
     [Fact]
     public Task LongStatusWrapsAndLeavesSaveOutsideScrollableContent() =>
         RunOnSta(() =>

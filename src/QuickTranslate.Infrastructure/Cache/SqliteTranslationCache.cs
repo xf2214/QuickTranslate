@@ -11,6 +11,7 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
     // JsonSerializer 的元数据缓存绑定在 options 实例上：每次调用 new 一个会丢失缓存、
     // 每次序列化/反序列化都重建类型元数据。翻译热路径上必须复用同一实例。
     private static readonly JsonSerializerOptions JsonOpts = new() { IncludeFields = true };
+    private const int OptionalCacheTimeoutSeconds = 1;
 
     private readonly string _dbPath;
     private readonly SqliteConnection _conn;
@@ -18,6 +19,7 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
     private readonly long _softLimit;
     // Only accessed under _gate (or during construction). Updates do not add rows.
     private long _rowCount;
+    private bool _disposed;
     private readonly ILogger<SqliteTranslationCache> _logger;
 
     // Microsoft.Data.Sqlite 不支持同一连接上的并发命令（重叠的 async 命令会抛
@@ -38,7 +40,7 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
             DataSource = _dbPath, Pooling = true, Mode = SqliteOpenMode.ReadWriteCreate,
             Cache = SqliteCacheMode.Shared
         }.ToString();
-        _conn = new SqliteConnection(connectionString);
+        _conn = new SqliteConnection(connectionString) { DefaultTimeout = OptionalCacheTimeoutSeconds };
         try
         {
             _conn.Open();
@@ -93,46 +95,40 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
         cmd.ExecuteNonQuery();
     }
 
-    public async Task<TranslationResult?> TryGetAsync(string normalizedKey, CancellationToken ct = default)
+    public Task<TranslationResult?> TryGetAsync(string normalizedKey, CancellationToken ct = default)
+        => RunDatabaseWorkAsync(() => ReadCore(normalizedKey, ct), ct);
+
+    private TranslationResult? ReadCore(string normalizedKey, CancellationToken ct)
     {
         var hash = TranslationCacheKey.Sha256Hex(normalizedKey);
-        await _gate.WaitAsync(ct);
-        try
-        {
-            using var cmd = _conn.CreateCommand();
-            // 单语句完成“命中计数 + 取结果”：旧实现 SELECT + UPDATE 两次往返，
-            // 命中的读也要付一次写盘；UPDATE...RETURNING 未命中时返回空（null）。
-            cmd.CommandText = @"UPDATE translation_cache SET last_hit_at = $t, hits = hits + 1
+        using var cmd = _conn.CreateCommand();
+        // Keep the result and its access statistics consistent in one statement.
+        cmd.CommandText = @"UPDATE translation_cache SET last_hit_at = $t, hits = hits + 1
             WHERE key_hash = $hash
             RETURNING result_json";
-            cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            cmd.Parameters.AddWithValue("$hash", hash);
-            var json = (string?)await cmd.ExecuteScalarAsync(ct);
-            if (json == null) return null;
+        cmd.Parameters.AddWithValue("$t", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        cmd.Parameters.AddWithValue("$hash", hash);
+        var json = (string?)cmd.ExecuteScalar();
+        ct.ThrowIfCancellationRequested();
+        if (json == null) return null;
 
-            TranslationResult? result;
-            try { result = JsonSerializer.Deserialize<TranslationResult>(json, JsonOpts); }
-            catch (JsonException ex)
-            {
-                LogFailure("CACHE_L2_INVALID", ex);
-                result = null;
-            }
-            if (result != null && result.NormalizedKey == normalizedKey &&
-                result.SourceText != null && !string.IsNullOrWhiteSpace(result.TargetText)) return result;
-
-            // Invalid persisted data is a miss; do not let one poisoned entry break
-            // every subsequent translation for this key. Never log JSON or key text.
-            using var delete = _conn.CreateCommand();
-            delete.CommandText = "DELETE FROM translation_cache WHERE key_hash=$hash";
-            delete.Parameters.AddWithValue("$hash", hash);
-            _rowCount -= await delete.ExecuteNonQueryAsync(ct);
-            _logger.LogWarning("Invalid cache entry removed [ErrorCode=CACHE_L2_INVALID]");
-            return null;
-        }
-        finally
+        TranslationResult? result;
+        try { result = JsonSerializer.Deserialize<TranslationResult>(json, JsonOpts); }
+        catch (JsonException ex)
         {
-            _gate.Release();
+            LogFailure("CACHE_L2_INVALID", ex);
+            result = null;
         }
+        if (result != null && result.NormalizedKey == normalizedKey &&
+            result.SourceText != null && !string.IsNullOrWhiteSpace(result.TargetText)) return result;
+
+        // Invalidate corrupt persisted data without logging the stored content.
+        using var delete = _conn.CreateCommand();
+        delete.CommandText = "DELETE FROM translation_cache WHERE key_hash=$hash";
+        delete.Parameters.AddWithValue("$hash", hash);
+        _rowCount -= delete.ExecuteNonQuery();
+        _logger.LogWarning("Invalid cache entry removed [ErrorCode=CACHE_L2_INVALID]");
+        return null;
     }
 
     /// <summary>
@@ -141,65 +137,60 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
     /// count. New insertion and maintenance are atomic: failed trimming skips the
     /// new cache write, rather than permitting unbounded growth during failures.
     /// </summary>
-    public async Task AddAsync(string normalizedKey, TranslationResult result, CancellationToken ct = default)
+    public Task AddAsync(string normalizedKey, TranslationResult result, CancellationToken ct = default)
+        => result is null ? Task.CompletedTask : RunDatabaseWorkAsync(() => AddCore(normalizedKey, result, ct), ct);
+
+    private void AddCore(string normalizedKey, TranslationResult result, CancellationToken ct)
     {
-        if (result == null) return;
         var hash = TranslationCacheKey.Sha256Hex(normalizedKey);
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var json = JsonSerializer.Serialize(result, JsonOpts);
 
-        await _gate.WaitAsync(ct);
-        try
-        {
-            using var transaction = _conn.BeginTransaction();
-            using var command = _conn.CreateCommand();
-            command.Transaction = transaction;
-            command.CommandText = @"INSERT INTO translation_cache(key_hash,key_payload,src_lang,dst_lang,mode,result_json,created_at,last_hit_at,hits)
+        ct.ThrowIfCancellationRequested();
+        using var transaction = _conn.BeginTransaction();
+        using var command = _conn.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = @"INSERT INTO translation_cache(key_hash,key_payload,src_lang,dst_lang,mode,result_json,created_at,last_hit_at,hits)
                 VALUES($hash,$payload,$src,$dst,$mode,$json,$t,$t,1)
                 ON CONFLICT(key_hash) DO NOTHING";
-            command.Parameters.AddWithValue("$hash", hash);
-            command.Parameters.AddWithValue("$payload", normalizedKey);
-            var parts = normalizedKey.Split('|', 4);
-            command.Parameters.AddWithValue("$src", parts.Length >= 1 ? parts[0] : "");
-            command.Parameters.AddWithValue("$dst", parts.Length >= 2 ? parts[1] : "");
-            command.Parameters.AddWithValue("$mode", parts.Length >= 3 && int.TryParse(parts[2], out var mode) ? mode : 0);
-            command.Parameters.AddWithValue("$json", json);
-            command.Parameters.AddWithValue("$t", now);
-            var inserted = await command.ExecuteNonQueryAsync(ct);
-            if (inserted == 0)
-            {
-                command.CommandText = @"UPDATE translation_cache SET result_json=$json,
+        command.Parameters.AddWithValue("$hash", hash);
+        command.Parameters.AddWithValue("$payload", normalizedKey);
+        var parts = normalizedKey.Split('|', 4);
+        command.Parameters.AddWithValue("$src", parts.Length >= 1 ? parts[0] : "");
+        command.Parameters.AddWithValue("$dst", parts.Length >= 2 ? parts[1] : "");
+        command.Parameters.AddWithValue("$mode", parts.Length >= 3 && int.TryParse(parts[2], out var mode) ? mode : 0);
+        command.Parameters.AddWithValue("$json", json);
+        command.Parameters.AddWithValue("$t", now);
+        var inserted = command.ExecuteNonQuery();
+        if (inserted == 0)
+        {
+            command.CommandText = @"UPDATE translation_cache SET result_json=$json,
                     last_hit_at=$t,hits=hits+1 WHERE key_hash=$hash";
-                await command.ExecuteNonQueryAsync(ct);
-            }
-
-            var deleted = 0;
-            if (_rowCount + inserted > _softLimit)
-            {
-                ct.ThrowIfCancellationRequested();
-                try { deleted = TrimCore(_maxKeep, transaction); }
-                catch (Exception ex) when (IsRecoverable(ex))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    LogFailure("CACHE_L2_TRIM", ex);
-                    return; // transaction disposal rolls back the new insertion too
-                }
-            }
-            ct.ThrowIfCancellationRequested();
-            transaction.Commit();
-            _rowCount += inserted - deleted;
+            command.ExecuteNonQuery();
         }
-        finally { _gate.Release(); }
-    }
 
-    public async Task<int> TrimAsync(int keep, CancellationToken ct = default)
-    {
-        if (keep <= 0) keep = _maxKeep;
-        await _gate.WaitAsync(ct);
-        try
+        var deleted = 0;
+        if (_rowCount + inserted > _softLimit)
         {
             ct.ThrowIfCancellationRequested();
-            var deleted = TrimCore(keep);
+            try { deleted = TrimCore(_maxKeep, transaction); }
+            catch (Exception ex) when (IsRecoverable(ex))
+            {
+                ct.ThrowIfCancellationRequested();
+                LogFailure("CACHE_L2_TRIM", ex);
+                return; // transaction disposal rolls back the new insertion too
+            }
+        }
+        ct.ThrowIfCancellationRequested();
+        transaction.Commit();
+        _rowCount += inserted - deleted;
+    }
+
+    public Task<int> TrimAsync(int keep, CancellationToken ct = default) => RunDatabaseWorkAsync(() =>
+    {
+        try
+        {
+            var deleted = TrimCore(keep > 0 ? keep : _maxKeep);
             _rowCount -= deleted;
             return deleted;
         }
@@ -209,26 +200,24 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
             LogFailure("CACHE_L2_TRIM", ex);
             return 0;
         }
-        finally { _gate.Release(); }
-    }
+    }, ct);
 
-    public async Task ClearAllAsync(CancellationToken ct = default)
+    public Task ClearAllAsync(CancellationToken ct = default) => RunDatabaseWorkAsync(() =>
     {
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ct.ThrowIfCancellationRequested();
             using (var cmd = _conn.CreateCommand())
             {
                 cmd.CommandText = "DELETE FROM translation_cache;";
-                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                cmd.ExecuteNonQuery();
             }
             _rowCount = 0;
+            ct.ThrowIfCancellationRequested();
             try
             {
                 using var vacCmd = _conn.CreateCommand();
                 vacCmd.CommandText = "VACUUM;";
-                await vacCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                vacCmd.ExecuteNonQuery();
             }
             catch (Exception ex) when (IsRecoverable(ex))
             {
@@ -241,17 +230,48 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
             LogFailure("CACHE_L2_CLEAR", ex);
             throw;
         }
-        finally { _gate.Release(); }
-    }
+    }, ct);
 
     public async Task<long> GetCountAsync(CancellationToken ct = default)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             return _rowCount;
         }
         finally { _gate.Release(); }
+    }
+
+    private Task RunDatabaseWorkAsync(Action action, CancellationToken ct)
+        => RunDatabaseWorkAsync(() => { action(); return true; }, ct);
+
+    private async Task<T> RunDatabaseWorkAsync<T>(Func<T> action, CancellationToken ct)
+    {
+        // Microsoft.Data.Sqlite commands are synchronous, including its async APIs.
+        // Keep the connection owned by the worker even when the caller stops waiting.
+        var operation = RunSerializedAsync();
+        try
+        {
+            return await operation.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _ = operation.ContinueWith(static faulted => { _ = faulted.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            throw;
+        }
+
+        async Task<T> RunSerializedAsync()
+        {
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                return await Task.Run(action, ct).ConfigureAwait(false);
+            }
+            finally { _gate.Release(); }
+        }
     }
 
     private long CountRows()
@@ -280,7 +300,14 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
 
     public void Dispose()
     {
-        _conn.Dispose();
-        _gate.Dispose();
+        // Queued operations still need the gate to detect disposal. No wait handle is used.
+        _gate.Wait();
+        try
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _conn.Dispose();
+        }
+        finally { _gate.Release(); }
     }
 }

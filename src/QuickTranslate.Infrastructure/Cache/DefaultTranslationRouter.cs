@@ -5,6 +5,7 @@ using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Cache;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Core.Translation;
+using QuickTranslate.Infrastructure.Translation;
 
 namespace QuickTranslate.Infrastructure.Cache;
 
@@ -58,7 +59,7 @@ public class DefaultTranslationRouter : ITranslationRouter
         }
 
         var l2Result = await TryReadL2Async(normalizedKey, ct);
-        if (l2Result != null)
+        if (l2Result != null && IsCurrent(identity))
         {
             _logger.LogDebug("L2 word cache hit");
             _cache.Add(normalizedKey, l2Result);
@@ -122,7 +123,7 @@ public class DefaultTranslationRouter : ITranslationRouter
         }
 
         var l2Result = await TryReadL2Async(normalizedKey, ct);
-        if (l2Result != null)
+        if (l2Result != null && IsCurrent(identity))
         {
             _logger.LogDebug("L2 block cache hit");
             _cache.Add(normalizedKey, l2Result);
@@ -209,9 +210,14 @@ public class DefaultTranslationRouter : ITranslationRouter
         while (true)
         {
             var snapshot = settings.CaptureTranslationSettings();
-            var providerName = _provider.Name;
+            var (providerName, cacheSettings) = _provider switch
+            {
+                TranslationProviderDispatcher dispatcher => dispatcher.CaptureCacheIdentity(snapshot),
+                QwenMtTranslationProvider qwen => qwen.CaptureCacheIdentity(snapshot),
+                _ => (_provider.Name, snapshot)
+            };
             if (snapshot.Revision != settings.TranslationSettingsRevision) continue;
-            return new(TranslationCacheKey.BuildForRequest(text, targetLang, mode, snapshot, providerName),
+            return new(TranslationCacheKey.BuildForRequest(text, targetLang, mode, cacheSettings, providerName),
                 snapshot.Quality, snapshot.Revision, settings);
         }
     }

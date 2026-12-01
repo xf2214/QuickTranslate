@@ -11,6 +11,7 @@ using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Capture;
 using QuickTranslate.Core.Geometry;
 using QuickTranslate.Core.Options;
+using QuickTranslate.Core.Selection;
 using QuickTranslate.Infrastructure.AppData;
 using QuickTranslate.Infrastructure.Ocr;
 using QuickTranslate.Tests.Infrastructure;
@@ -73,12 +74,147 @@ public class RealOcrRecognitionTests
         public string GetLogDirectory() => Path.Combine(_dir, "logs");
     }
 
-    private PaddleOcrV6Engine CreateEngine()
+    private PaddleOcrV6Engine CreateEngine(Func<string, bool>? isPlausibleWord = null, List<SpyLogEntry>? entries = null)
     {
-        var logger = new SpyLogger<PaddleOcrV6Engine>(new System.Collections.Generic.List<SpyLogEntry>());
+        var logger = new SpyLogger<PaddleOcrV6Engine>(entries ?? []);
         var settings = Options.Create(new AppSettings());
         var stubApp = new StubAppDataProvider(ModelsDir);
-        return new PaddleOcrV6Engine(settings, stubApp, logger);
+        return new PaddleOcrV6Engine(settings, stubApp, logger, isPlausibleWord);
+    }
+
+    [Theory]
+    [InlineData(12, 72, 40)]
+    [InlineData(16, 82, 43)]
+    public async Task RecognizeWord_TightRowsKeepNeighborInkOutOfWordBoxes(int fontSize, int x, int y)
+    {
+        if (!ModelsPresent) return;
+
+        var region = new PhysicalRect(-730, 420, 372, 80);
+        using var frame = new ScreenFrame(new Bitmap(region.Width, region.Height, PixelFormat.Format32bppArgb), region, MonitorId.Empty);
+        using (var graphics = Graphics.FromImage(frame.Bitmap))
+        using (var font = new Font("Segoe UI", fontSize, FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var format = (StringFormat)StringFormat.GenericTypographic.Clone())
+        {
+            graphics.Clear(Color.White);
+            graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            DrawRow(["any", "it", "found", "is", "where"], 44, 31 - fontSize);
+            DrawRow(["quick", "the", "jumping", "dogs"], 40, 32);
+            DrawRow(["(navigation)", "the", "jumping,", "dogs."], 48, 33 + fontSize);
+
+            void DrawRow(string[] tokens, int left, int top)
+            {
+                foreach (string token in tokens)
+                {
+                    graphics.DrawString(token, font, Brushes.Black, left, top, format);
+                    left += 4 + (int)Math.Round(graphics.MeasureString(token, font, PointF.Empty, format).Width);
+                }
+            }
+        }
+
+        using var engine = CreateEngine();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        // Seed the same-frame cache with unspecialized recognition first.
+        var reference = await engine.RecognizeAsync(frame, region, cts.Token, forceCpu: true);
+        Assert.Contains(reference.Lines, line => line.Text == "quick the jumping dogs");
+
+        var anchor = new PhysicalPoint(region.X + x, region.Y + y);
+        var layout = await engine.RecognizeWordAsync(frame, anchor, region, cts.Token);
+        var selection = new WordSelector(new DefaultWordBoxResolver()).SelectWord(layout, anchor);
+
+        Assert.Equal("the", selection.Text);
+        Assert.True(selection.Box.Contains(anchor), $"Expected {selection.Box} to contain {anchor}");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecognizeWord_UsesAnchorLineForExactHitAndFullBandForFallback(bool numbersOnly)
+    {
+        if (!ModelsPresent) return;
+
+        using var engine = CreateEngine(word => string.Equals(word, "target", StringComparison.OrdinalIgnoreCase));
+        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        string target = numbersOnly ? "123456" : "target";
+        using var referenceFrame = MakeFrame();
+        using var wordFrame = MakeFrame();
+        var selector = new WordSelector(new DefaultWordBoxResolver());
+
+        var reference = await engine.RecognizeAsync(referenceFrame, referenceFrame.Region, cts.Token, forceCpu: true);
+        Assert.Equal(3, reference.LineCount);
+        var targetBox = Assert.Single(reference.Lines.SelectMany(line => line.Words), w => w.Text == target).Box;
+        var anchor = new PhysicalPoint(targetBox.Left + targetBox.Width / 2, targetBox.Top + targetBox.Height / 2);
+        var expected = selector.SelectWord(reference, anchor);
+
+        var actual = await ((IOcrEngine)engine).RecognizeWordAsync(wordFrame, anchor, wordFrame.Region, cts.Token);
+
+        Assert.Equal(expected.Text, selector.SelectWord(actual, anchor).Text);
+        if (numbersOnly)
+        {
+            Assert.Equal(reference.Lines.Select(line => line.Text), actual.Lines.Select(line => line.Text));
+            Assert.True(engine.LastDetCacheHit);
+            Assert.Equal(1, engine.LastRecCacheHits);
+        }
+        else
+        {
+            Assert.Equal(target, expected.Text);
+            Assert.Equal(target, Assert.Single(actual.Lines).Text);
+            Assert.True(selector.SelectWord(actual, anchor).Box.Contains(anchor));
+        }
+
+        ScreenFrame MakeFrame()
+        {
+            var bitmap = new Bitmap(380, 96, PixelFormat.Format32bppArgb);
+            using var graphics = Graphics.FromImage(bitmap);
+            using var font = new Font("Segoe UI", 18, FontStyle.Regular, GraphicsUnit.Pixel);
+            graphics.Clear(Color.White);
+            graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            graphics.DrawString("Nearby words on the previous row.", font, Brushes.Black, 20, 4);
+            graphics.DrawString(target, font, Brushes.Black, 20, 32);
+            graphics.DrawString("Nearby words on the following row.", font, Brushes.Black, 20, 60);
+            return new ScreenFrame(bitmap, new PhysicalRect(-700, 420, bitmap.Width, bitmap.Height), MonitorId.Empty);
+        }
+    }
+
+    [Fact]
+    public async Task RecognizeWord_ChoosesLayoutAtItsLastVisibleGlyph()
+    {
+        if (!ModelsPresent) return;
+
+        const string line = "article VisibleLayoutInterval source";
+        const string target = "Layout";
+        using var scene = new Bitmap(850, 210, PixelFormat.Format32bppArgb);
+        using var graphics = Graphics.FromImage(scene);
+        using var font = new Font("Segoe UI", 21, FontStyle.Regular, GraphicsUnit.Pixel);
+        using var format = (StringFormat)StringFormat.GenericTypographic.Clone();
+        graphics.Clear(Color.White);
+        graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        format.SetMeasurableCharacterRanges([new CharacterRange(line.IndexOf(target, StringComparison.Ordinal), target.Length)]);
+        using var measured = graphics.MeasureCharacterRanges(line, font, new RectangleF(0, 0, scene.Width, 50), format)[0];
+        var bounds = measured.GetBounds(graphics);
+        float left = 432 - bounds.Right;
+        graphics.DrawString(line, font, Brushes.Black, new PointF(left, 92), format);
+        graphics.DrawString("This is a controlled sample", font, Brushes.Black, new PointF(325, 60), format);
+        graphics.DrawString("For local recognition only", font, Brushes.Black, new PointF(332, 124), format);
+
+        int firstColumn = (int)Math.Floor(left + bounds.Left);
+        int endColumn = (int)Math.Ceiling(left + bounds.Right);
+        int lastInk = Enumerable.Range(firstColumn, endColumn - firstColumn)
+            .Last(x => Enumerable.Range(92, 30).Any(y => scene.GetPixel(x, y).R <= 120));
+        var anchor = new PhysicalPoint(lastInk - 1, 110);
+        var region = new PhysicalRect(anchor.X - 186, anchor.Y - 40, 372, 80);
+        var band = new PhysicalRect(region.X, anchor.Y - 30, region.Width, 60);
+        using var frame = new ScreenFrame(scene.Clone(new Rectangle(region.X, region.Y, region.Width, region.Height),
+            PixelFormat.Format32bppArgb), region, MonitorId.Empty);
+        var logs = new List<SpyLogEntry>();
+        using var engine = CreateEngine(word => word is "article" or "source", logs);
+
+        var layout = await engine.RecognizeWordAsync(frame, anchor, band);
+        var selection = new WordSelector(new DefaultWordBoxResolver()).SelectWord(layout, anchor);
+
+        Assert.Equal(target, selection.Text);
+        Assert.True(selection.Box.Contains(anchor));
+        Assert.Contains(logs, entry => entry.Message.StartsWith("WordBox:", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs, entry => entry.Message.Contains("VisibleLayoutInterval", StringComparison.Ordinal));
     }
 
     [Theory]

@@ -9,10 +9,13 @@ namespace QuickTranslate.Infrastructure.Logging;
 
 public static class LoggerConfigurator
 {
+    internal const string SelfLogFileName = "QuickTranslate-serilog-selflog.txt";
+
     public static ILoggerFactory Configure(AppSettings settings, string logDirectory)
     {
         Directory.CreateDirectory(logDirectory);
         var logPath = Path.Combine(logDirectory, "QuickTranslate-.log");
+        var selfLogPath = Path.Combine(logDirectory, SelfLogFileName);
 
         // 初始级别来自启动时可得的设置（设置异步加载时可能是默认值）；
         // 加载完成后 SettingsInitializationService 会再次调用 LoggingSwitch.SetDebugEnabled
@@ -25,7 +28,6 @@ public static class LoggerConfigurator
         {
             try
             {
-                var selfLogPath = Path.Combine(Path.GetTempPath(), "QuickTranslate-serilog-selflog.txt");
                 File.AppendAllText(selfLogPath, $"[{DateTime.Now:O}] {msg}{Environment.NewLine}");
             }
             catch

@@ -30,6 +30,8 @@ public static class ProjectionWordSegmenter
 
     // 段最小宽度（像素）
     private const int MinSegmentWidth = 2;
+    private const float SingleColumnStrokeHeightFactor = 0.40f;
+    private const int SingleColumnNeighborGapRatio = 2;
 
     // 置信度区分：投影精确 > 受约束切分（比例法兜底在调用方，置信度更低）
     private const float ProjectionConfidence = 0.9f;
@@ -52,6 +54,12 @@ public static class ProjectionWordSegmenter
     // 远小于 1，保证"干净切点（零墨水）永远优于切墨水列"，
     // 仅在同代价切点之间按接近期望宽度择优（处理粘连墨块等无空白可切的场景）。
     private const double WidthDeviationPenalty = 0.02;
+
+    private const double CompoundLineMinWidthRatio = 0.50;
+
+    // Ink is counted in pixels. Favor equal cells only when their cuts align noticeably better.
+    private const double IdentifierCellShiftCost = 1.4;
+    private const double IdentifierCellFitMargin = 0.20;
 
     /// <summary>
     /// 精确对齐切分：投影段数与 token 数一致才成功。
@@ -179,6 +187,7 @@ public static class ProjectionWordSegmenter
         int n = tokens.Length;
         int effH = profile.EffectiveHeight > 0 ? profile.EffectiveHeight : profile.Height;
         int noiseFloor = ComputeNoiseFloor(effH);
+        int minSingleColumnInk = Math.Max(3, (int)Math.Ceiling(effH * SingleColumnStrokeHeightFactor));
 
         for (int level = 0; level < GapHeightFactors.Length; level++)
         {
@@ -186,7 +195,7 @@ public static class ProjectionWordSegmenter
                 ? Math.Max(3, (int)Math.Round(effH * 0.20f))
                 : GapMinPx;
             int gapThreshold = Math.Max(minGap, (int)Math.Round(profile.Height * GapHeightFactors[level]));
-            var segments = BuildSegmentsFromInk(profile.ColInk, noiseFloor, gapThreshold);
+            var segments = BuildSegmentsFromInk(profile.ColInk, noiseFloor, gapThreshold, minSingleColumnInk);
             if (segments.Count == 0)
                 continue;
 
@@ -453,7 +462,7 @@ public static class ProjectionWordSegmenter
                     IReadOnlyList<(int Start, int End)> bounds;
                     try
                     {
-                        bounds = SplitSegmentByRuns(token, runs, startX, endX, profile.ColInk);
+                        bounds = SplitSegmentByRuns(token, runs, startX, endX, profile.ColInk, noiseFloor);
                     }
                     catch
                     {
@@ -527,17 +536,64 @@ public static class ProjectionWordSegmenter
 
         if (!TrySplitFusedToken(token, startX, endX, profile, noiseFloor, isPlausibleWord, out var parts))
         {
-            result.Add(BuildWord(startX, endX, token, rotated180, bmpW,
-                localBox, frameRegion, lineY, tightTop, tightBottom, confidence, lineIndex));
+            var word = BuildWord(startX, endX, token, rotated180, bmpW,
+                localBox, frameRegion, lineY, tightTop, tightBottom, confidence, lineIndex);
+            result.Add(WithMeasuredSubwords(word, startX, endX, rotated180, profile.ColInk, noiseFloor));
             return 0;
         }
 
         foreach (var (text, x1, x2) in parts)
         {
-            result.Add(BuildWord(x1, x2, text, rotated180, bmpW,
-                localBox, frameRegion, lineY, tightTop, tightBottom, confidence, lineIndex));
+            var word = BuildWord(x1, x2, text, rotated180, bmpW,
+                localBox, frameRegion, lineY, tightTop, tightBottom, confidence, lineIndex);
+            result.Add(WithMeasuredSubwords(word, x1, x2, rotated180, profile.ColInk, noiseFloor));
         }
         return parts.Count - 1;
+    }
+
+    private static OcrWord WithMeasuredSubwords(OcrWord word, int startX, int endX, bool rotated180, int[] colInk,
+        int noiseFloor)
+    {
+        var text = word.Text;
+        int marker = 1;
+        while (marker < text.Length && text[marker] != '_' && !char.IsUpper(text[marker]))
+            marker++;
+        if (marker == text.Length || text.Length < 2)
+            return word;
+
+        var parts = TextRunSplitter.SplitSubwords(text);
+        if (parts.Count < 2)
+            return word;
+
+        var runs = new List<TextRunSplitter.TextRun>(parts.Count);
+        int position = 0;
+        foreach (var (start, length) in parts)
+        {
+            if (start > position)
+                runs.Add(new TextRunSplitter.TextRun(position, start - position, TextRunSplitter.CharClass.Punct));
+            runs.Add(new TextRunSplitter.TextRun(start, length, TextRunSplitter.CharClass.Word));
+            position = start + length;
+        }
+        if (position < text.Length)
+            runs.Add(new TextRunSplitter.TextRun(position, text.Length - position, TextRunSplitter.CharClass.Punct));
+        if (endX - startX < runs.Count)
+            return word;
+
+        var bounds = SplitSegmentByRuns(text, runs, startX, endX, colInk, noiseFloor, identifier: true);
+        var measured = new List<OcrSubword>(parts.Count);
+        for (int i = 0; i < runs.Count; i++)
+        {
+            var run = runs[i];
+            if (run.Class != TextRunSplitter.CharClass.Word)
+                continue;
+
+            var (left, right) = bounds[i];
+            int screenX = rotated180 ? word.Box.Right - (right - startX) : word.Box.Left + (left - startX);
+            var box = new PhysicalRect(screenX, word.Box.Y, right - left, word.Box.Height);
+            measured.Add(new OcrSubword(run.Start, run.Length, box));
+        }
+
+        return word with { Subwords = measured };
     }
 
     /// <summary>
@@ -741,8 +797,18 @@ public static class ProjectionWordSegmenter
     /// </summary>
     private static (int Start, int End)[] SplitSegmentByRuns(
         string token, IReadOnlyList<TextRunSplitter.TextRun> runs,
-        int startX, int endX, int[] colInk)
+        int startX, int endX, int[] colInk, int noiseFloor, bool identifier = false)
     {
+        bool path = runs[0].Class == TextRunSplitter.CharClass.Word && runs[^1].Class == TextRunSplitter.CharClass.Word &&
+            (token.Contains('/') || token.Contains('\\') || token.Contains('.'));
+        bool useGlyphWidths = (identifier || path) &&
+            token.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '/' or '\\' or '.');
+        if (useGlyphWidths && TryFindGlyphBoundaries(colInk, noiseFloor, startX, endX, token.Length) is { } glyphCuts)
+        {
+            return runs.Select(run => (glyphCuts[run.Start], glyphCuts[run.Start + run.Length])).ToArray();
+        }
+
+        bool equalCells = identifier && useGlyphWidths && FitsEqualIdentifierCells(token, startX, endX, colInk);
         var weights = new double[runs.Count];
         double total = 0;
         for (int ri = 0; ri < runs.Count; ri++)
@@ -750,7 +816,7 @@ public static class ProjectionWordSegmenter
             double w = 0;
             var r = runs[ri];
             for (int ci = r.Start; ci < r.Start + r.Length; ci++)
-                w += TextRunSplitter.CharWeight(token[ci]);
+                w += useGlyphWidths && !equalCells ? EstimatedGlyphWidth(token[ci]) : TextRunSplitter.CharWeight(token[ci]);
             weights[ri] = Math.Max(0.5, w);
             total += weights[ri];
         }
@@ -783,12 +849,16 @@ public static class ProjectionWordSegmenter
         }
 
         // 2) 每个切点在相邻切点围成的单元格内、估算点 ±window 范围找墨水最少列
-        int window = Math.Max(2, (int)Math.Round(span * 0.2));
+        // Search around each estimated character boundary. A wide window on a long
+        // identifier can jump into the middle of a neighboring subword.
+        int window = equalCells ? 1
+            : useGlyphWidths ? Math.Max(2, (int)Math.Ceiling(span * 0.65 / token.Length))
+            : Math.Max(2, (int)Math.Round(span * 0.2));
         for (int i = 0; i < cutCount; i++)
         {
             int lo = (i == 0 ? startX : cuts[i - 1]) + 1;
             int hi = (i == cutCount - 1 ? endX : cuts[i + 1]) - 1;
-            cuts[i] = RefineCut(colInk, cuts[i], lo, hi, window);
+            cuts[i] = RefineCut(colInk, cuts[i], lo, hi, window, betweenColumns: equalCells);
         }
 
         int cur = startX;
@@ -801,8 +871,73 @@ public static class ProjectionWordSegmenter
         return bounds;
     }
 
+    // When glyphs are isolated and the count agrees with the text, map by their order on screen.
+    private static int[]? TryFindGlyphBoundaries(int[] ink, int noiseFloor, int start, int end, int glyphCount)
+    {
+        if (end - start < glyphCount) return null;
+        var cuts = new int[glyphCount + 1];
+        cuts[0] = start;
+        cuts[glyphCount] = end;
+        int count = 0;
+        int lastInkEnd = start;
+        for (int x = start; x < end;)
+        {
+            if (ink[x] < noiseFloor)
+            {
+                x++;
+                continue;
+            }
+
+            if (count == glyphCount) return null;
+            if (count > 0) cuts[count] = lastInkEnd + (x - lastInkEnd) / 2;
+            count++;
+            do { x++; } while (x < end && ink[x] >= noiseFloor);
+            lastInkEnd = x;
+        }
+
+        return count == glyphCount ? cuts : null;
+    }
+
+    private static bool FitsEqualIdentifierCells(string token, int start, int end, int[] ink)
+    {
+        int span = end - start;
+        if (token.Length < 3 || span < token.Length) return false;
+
+        double totalUnits = 0;
+        foreach (char c in token) totalUnits += EstimatedGlyphWidth(c);
+
+        double equalCost = 0, proportionalCost = 0, units = 0;
+        for (int i = 1; i < token.Length; i++)
+        {
+            units += EstimatedGlyphWidth(token[i - 1]);
+            equalCost += FitCost(start + (int)Math.Round(span * i / (double)token.Length));
+            proportionalCost += FitCost(start + (int)Math.Round(span * units / totalUnits));
+        }
+
+        return equalCost + (token.Length - 1) * IdentifierCellFitMargin < proportionalCost;
+
+        double FitCost(int cut)
+        {
+            cut = Math.Clamp(cut, start + 1, end - 1);
+            double cost = CutInk(ink, cut, betweenColumns: true);
+            if (cut > start + 1) cost = Math.Min(cost, CutInk(ink, cut - 1, betweenColumns: true) + IdentifierCellShiftCost);
+            if (cut < end - 1) cost = Math.Min(cost, CutInk(ink, cut + 1, betweenColumns: true) + IdentifierCellShiftCost);
+            return cost;
+        }
+    }
+
+    // Estimates seed the local projection search. Measured line width still sets the scale.
+    private static double EstimatedGlyphWidth(char c) => c switch
+    {
+        'i' or 'l' or 'I' => 0.55,
+        'f' or 'j' or 'r' or 't' => 0.75,
+        'm' or 'w' or 'M' or 'W' => 1.45,
+        >= 'A' and <= 'Z' => 1.15,
+        _ => TextRunSplitter.CharWeight(c),
+    };
+
     /// <summary>在 [lo,hi] 内、估算点 ±window 范围找墨水最少列作为切点（平局取更接近估算点者）。</summary>
-    private static int RefineCut(int[] colInk, int estimate, int lo, int hi, int window)
+    private static int RefineCut(int[] colInk, int estimate, int lo, int hi, int window, bool betweenColumns = false)
     {
         if (lo > hi) return lo;
         estimate = Math.Clamp(estimate, lo, hi);
@@ -814,7 +949,7 @@ public static class ProjectionWordSegmenter
         int bestDist = int.MaxValue;
         for (int x = wLo; x <= wHi; x++)
         {
-            int ink = x >= 0 && x < colInk.Length ? colInk[x] : 0;
+            int ink = CutInk(colInk, x, betweenColumns);
             int dist = Math.Abs(x - estimate);
             if (ink < bestInk || (ink == bestInk && dist < bestDist))
             {
@@ -824,6 +959,12 @@ public static class ProjectionWordSegmenter
             }
         }
         return best;
+    }
+
+    private static int CutInk(int[] ink, int x, bool betweenColumns)
+    {
+        int right = x >= 0 && x < ink.Length ? ink[x] : 0;
+        return betweenColumns && x > 0 && x <= ink.Length ? Math.Min(right, ink[x - 1]) : right;
     }
 
     private static bool IsPureCjk(string token)
@@ -843,6 +984,7 @@ public static class ProjectionWordSegmenter
     {
         double[] units = tokens.Select(t => (double)Math.Max(1, t.Length)).ToArray();
         double totalUnits = units.Sum();
+        bool hasSingleCharacterToken = tokens.Any(static token => token.Length == 1);
 
         while (segments.Count > targetCount)
         {
@@ -850,12 +992,15 @@ public static class ProjectionWordSegmenter
             double bestCost = double.MaxValue;
             for (int i = 0; i < segments.Count - 1; i++)
             {
+                int gap = segments[i + 1].StartX - segments[i].EndX;
+                if (!hasSingleCharacterToken && SkipsCloserStrokeNeighbor(segments, i, gap))
+                    continue;
+
                 // 代价 = 合并后的宽度对齐偏差（段→token 按位次映射，合并位置决定对齐）：
                 // 紧排版下词间空隙可能小于词内空隙（字距/两端对齐），纯按最小空隙
                 // 会在词间隙合并，使下游 token 的框整体左移、吸入前词墨水
                 // （选框“连通到前面的内容”且偏离光标）。间隙仅作同偏差下的次级偏好。
                 double dev = MergeAlignmentDeviation(segments, i, targetCount, units, totalUnits);
-                int gap = segments[i + 1].StartX - segments[i].EndX;
                 double cost = dev + gap * 0.001;
                 if (cost < bestCost)
                 {
@@ -868,6 +1013,17 @@ public static class ProjectionWordSegmenter
             segments.RemoveAt(bestIdx + 1);
         }
         return WidthsAligned(segments, tokens);
+    }
+
+    private static bool SkipsCloserStrokeNeighbor(List<(int StartX, int EndX)> segments, int leftIndex, int gap)
+    {
+        var left = segments[leftIndex];
+        var right = segments[leftIndex + 1];
+        // A detached stem belongs beside the clearly closer glyph, before the wider word gap.
+        return (left.EndX - left.StartX == 1 && leftIndex > 0 &&
+                gap >= SingleColumnNeighborGapRatio * (left.StartX - segments[leftIndex - 1].EndX)) ||
+               (right.EndX - right.StartX == 1 && leftIndex + 2 < segments.Count &&
+                gap >= SingleColumnNeighborGapRatio * (segments[leftIndex + 2].StartX - right.EndX));
     }
 
     /// <summary>假设合并 segments[mergeIdx] 与后一段后，各段宽相对 token 期望宽的总偏差。</summary>
@@ -907,6 +1063,7 @@ public static class ProjectionWordSegmenter
         foreach (var t in tokens) totalUnits += Math.Max(1, t.Length);
 
         double minRatio = double.MaxValue, maxRatio = 0;
+        bool severelyNarrowWord = false;
         for (int i = 0; i < segments.Count; i++)
         {
             double exp = span * Math.Max(1, tokens[i].Length) / totalUnits;
@@ -914,8 +1071,17 @@ public static class ProjectionWordSegmenter
             double ratio = (segments[i].EndX - segments[i].StartX) / exp;
             if (ratio < minRatio) minRatio = ratio;
             if (ratio > maxRatio) maxRatio = ratio;
+            if (ratio < CompoundLineMinWidthRatio && tokens[i].Length >= 4 && tokens[i].All(char.IsAsciiLetterOrDigit))
+            {
+                severelyNarrowWord = true;
+            }
         }
-        return !(minRatio < 0.55 && maxRatio > 1.45);
+        if (minRatio < 0.55 && maxRatio > 1.45) return false;
+
+        // A gap between letters of a long identifier can win over a narrow word space.
+        // When a word is severely narrowed on such a line, let the constrained pass
+        // consider the smaller gaps before accepting a projection match.
+        return !severelyNarrowWord || !tokens.Any(static token => TextRunSplitter.SplitSubwords(token).Count > 1);
     }
 
     // ===== 墨水投影分析 =====
@@ -1101,9 +1267,12 @@ public static class ProjectionWordSegmenter
         return (profile.DominantTop, profile.DominantBottom);
     }
 
-    private static List<(int StartX, int EndX)> BuildSegmentsFromInk(int[] colInk, int noiseFloor, int gapThreshold)
+    private static List<(int StartX, int EndX)> BuildSegmentsFromInk(int[] colInk, int noiseFloor, int gapThreshold,
+        int minSingleColumnInk)
     {
         bool HasInk(int x) => colInk[x] >= noiseFloor;
+        // Thin glyphs such as l can occupy one column. Keep their tall strokes while filtering isolated noise.
+        bool IsUsableSegment(int start, int end) => end - start >= MinSegmentWidth || colInk[start] >= minSingleColumnInk;
 
         var segments = new List<(int, int)>();
         int segStart = -1;
@@ -1123,7 +1292,7 @@ public static class ProjectionWordSegmenter
                 if (runEmpty >= gapThreshold)
                 {
                     int endX = x - runEmpty + 1;
-                    if (endX - segStart >= MinSegmentWidth)
+                    if (IsUsableSegment(segStart, endX))
                         segments.Add((segStart, endX));
                     segStart = -1;
                     runEmpty = 0;
@@ -1134,7 +1303,7 @@ public static class ProjectionWordSegmenter
         if (segStart >= 0)
         {
             int endX = colInk.Length - runEmpty;
-            if (endX - segStart >= MinSegmentWidth)
+            if (IsUsableSegment(segStart, endX))
                 segments.Add((segStart, endX));
         }
 

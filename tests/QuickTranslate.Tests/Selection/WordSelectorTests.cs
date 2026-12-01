@@ -63,6 +63,51 @@ public class WordSelectorTests
         Assert.Equal(target.Box, result.Box);
     }
 
+    [Theory]
+    [InlineData(149, 30)] // 行内、词框下方，水平指向较长的单词。
+    [InlineData(151, 20)] // 两词空隙内，距离较长的单词更近。
+    public void AnchorOutsideInkBoxes_PrefersCloserWordOverSmallerPaddedNeighbor(int x, int y)
+    {
+        var target = new OcrWord(new PhysicalRect(100, 10, 50, 15), "large", 0.99f, 0);
+        var neighbor = new OcrWord(new PhysicalRect(154, 10, 14, 15), "is", 0.99f, 0);
+        var line = new OcrLine(new PhysicalRect(100, 0, 68, 40), new[] { target, neighbor });
+
+        var result = _selector.SelectWord(CreateOcr(line), new PhysicalPoint(x, y));
+
+        Assert.Equal(target.Text, result.Text);
+        Assert.Equal(target.Box, result.Box);
+    }
+
+    [Fact]
+    public void AnchorBelowIdentifierInkBox_StillSelectsThePointedSubword()
+    {
+        var word = new OcrWord(new PhysicalRect(0, 10, 220, 15), "SelectionOverlayWindow", 0.99f, 0);
+        var line = new OcrLine(new PhysicalRect(0, 0, 220, 40), new[] { word });
+
+        var result = _selector.SelectWord(CreateOcr(line), new PhysicalPoint(145, 30));
+
+        Assert.Equal("Overlay", result.Text);
+    }
+
+    [Theory]
+    [InlineData("MiniWindow", 0)]
+    [InlineData("(MiniWindow)", 1)]
+    public void IdentifierSelection_UsesPixelAlignedSubwordInsteadOfCharacterRatio(string text, int offset)
+    {
+        var left = new PhysicalRect(102, 40, 19, 16);
+        var right = new PhysicalRect(122, 40, 57, 16);
+        var word = new OcrWord(new PhysicalRect(100, 40, 80, 16), text, 0.99f, 0)
+        {
+            Subwords = new[] { new OcrSubword(offset, 4, left), new OcrSubword(offset + 4, 6, right) }
+        };
+        var line = new OcrLine(word.Box, new[] { word });
+
+        var result = _selector.SelectWord(CreateOcr(line), new PhysicalPoint(124, 45));
+
+        Assert.Equal("Window", result.Text);
+        Assert.Equal(right, result.Box);
+    }
+
     [Fact]
     public void Case1b_CursorVerticallyOutsideTightenedWordBox_StillSelectsSameLineWord()
     {

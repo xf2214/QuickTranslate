@@ -58,6 +58,7 @@ public class CacheCleanupServiceTests : IDisposable
 
         var log1 = Path.Combine(_logDir, "QuickTranslate-20261104.log");
         File.WriteAllBytes(log1, new byte[2048]);
+        File.WriteAllBytes(Path.Combine(_logDir, "QuickTranslate-serilog-selflog.txt"), new byte[32]);
 
         var modelsDir = Path.Combine(_appDataDir, "models");
         Directory.CreateDirectory(modelsDir);
@@ -80,9 +81,9 @@ public class CacheCleanupServiceTests : IDisposable
         Assert.Equal(42, summary.L2RowCount);
         Assert.Equal(1024, summary.L2FileSizeBytes);
         Assert.Equal(1, summary.LogFileCount);
-        Assert.Equal(2048, summary.LogFileSizeBytes);
+        Assert.Equal(2048 + 32, summary.LogFileSizeBytes);
         Assert.Equal(512, summary.TempFileSizeBytes);
-        Assert.Equal(1024 + 2048 + 512, summary.TotalDiskBytes);
+        Assert.Equal(1024 + 2048 + 32 + 512, summary.TotalDiskBytes);
     }
 
     [Fact]
@@ -91,6 +92,8 @@ public class CacheCleanupServiceTests : IDisposable
         // Arrange
         var logFile = Path.Combine(_logDir, "test.log");
         File.WriteAllBytes(logFile, new byte[100]);
+        var diagnosticLog = Path.Combine(_logDir, "QuickTranslate-serilog-selflog.txt");
+        File.WriteAllBytes(diagnosticLog, new byte[40]);
 
         var modelsDir = Path.Combine(_appDataDir, "models");
         Directory.CreateDirectory(modelsDir);
@@ -110,8 +113,9 @@ public class CacheCleanupServiceTests : IDisposable
         await mockL2.Received(1).ClearAllAsync(Arg.Any<CancellationToken>());
 
         Assert.False(File.Exists(logFile));
+        Assert.False(File.Exists(diagnosticLog));
         Assert.False(File.Exists(tempFile));
-        Assert.Equal(1, result.LogsDeleted);
+        Assert.Equal(2, result.LogsDeleted);
         Assert.Equal(1, result.TempFilesDeleted);
         Assert.True(result.L2Cleared);
         Assert.True(result.FreedBytes >= 300);

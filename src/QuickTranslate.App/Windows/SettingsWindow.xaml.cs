@@ -6,6 +6,7 @@ using System.Windows.Media.Animation;
 using SWC = System.Windows.Controls;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using QuickTranslate.App.Coordination;
 using QuickTranslate.App.Validation;
 using QuickTranslate.App.Windows.Controls;
 using QuickTranslate.Core.Abstractions;
@@ -13,7 +14,6 @@ using QuickTranslate.Core.Cache;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Core.Translation;
 using QuickTranslate.Infrastructure.AppData;
-using QuickTranslate.Infrastructure.Logging;
 using QuickTranslate.Infrastructure.Translation;
 using WpfMessageBox = System.Windows.MessageBox;
 
@@ -21,7 +21,6 @@ namespace QuickTranslate.App.Windows;
 
 public partial class SettingsWindow : Window
 {
-    private static readonly SemaphoreSlim SaveGate = new(1, 1);
     private readonly ISettingsManager _settingsManager;
     private readonly IHotkeyBroker _hotkeyBroker;
     private readonly IStartupRegistrar _startupRegistrar;
@@ -68,8 +67,6 @@ public partial class SettingsWindow : Window
         CleanCacheButton.Click += OnCleanCacheClicked;
         OpenAppDataButton.Click += OnOpenAppDataClicked;
         OpenLogDirButton.Click += OnOpenLogDirClicked;
-        DebugLoggingBox.Checked += (s, e) => LoggingSwitch.SetDebugEnabled(true);
-        DebugLoggingBox.Unchecked += (s, e) => LoggingSwitch.SetDebugEnabled(false);
     }
 
     public static SettingsWindow Create(IServiceProvider sp)
@@ -475,8 +472,6 @@ public partial class SettingsWindow : Window
             if (providerKind == TranslationProviderKind.CustomOpenAi && (endpoint.Length != 0 || typedKey.Length != 0))
                 _ = ChatCompletionsEndpoint.ForRequest(endpoint, authenticated: requiresKey);
 
-            bool debugEnabled = DebugLoggingBox.IsChecked == true;
-
             var targetLangItem = TargetLanguageBox.SelectedItem as SWC.ComboBoxItem;
             var displayStyleItem = PopupDisplayStyleBox.SelectedItem as SWC.ComboBoxItem;
             var displayStyle = displayStyleItem?.Tag?.ToString() ?? "detailed";
@@ -490,9 +485,7 @@ public partial class SettingsWindow : Window
                 TranslationQuality = GetQualityFromRadio(),
                 StartWithWindows = StartOnBootBox.IsChecked == true,
                 CloseOnOutsideClick = CloseOutsideBox.IsChecked == true,
-                DebugLogging = debugEnabled,
-                // 调试模式由托盘菜单控制，保存设置时保留当前值
-                DebugOverlayMode = _appSettings.DebugOverlayMode,
+                DebugLogging = DebugLoggingBox.IsChecked == true,
                 EnableTextToSpeech = EnableReadAloudBox.IsChecked == true,
                 EnableSelectedTextProbe = _appSettings.EnableSelectedTextProbe,
                 EnableDragSelection = EnableDragSelectionBox.IsChecked == true,
@@ -510,14 +503,13 @@ public partial class SettingsWindow : Window
 
             bool replaceKey = requiresKey && typedKey.Length != 0;
             bool changeKey = replaceKey || _apiKeyCleared;
-            await SaveWithHotkeysAsync(_hotkeyBroker, _appSettings, newSettings,
-                () => PersistSettingsAsync(newSettings, changeKey, replaceKey ? typedKey : null));
+            await SettingsSaveCoordinator.SaveWindowAsync(_hotkeyBroker, _appSettings, newSettings,
+                settings => PersistSettingsAsync(settings, changeKey, replaceKey ? typedKey : null));
 
             if (newSettings.StartWithWindows)
                 _startupRegistrar.Enable();
             else
                 _startupRegistrar.Disable();
-            LoggingSwitch.SetDebugEnabled(debugEnabled);
 
             // 更新其他 HotkeyRecorder 的 OtherHotkey（指向新保存的）
             WordHotkeyRecorder.OtherHotkey = new HotkeyCombo(newSettings.BlockHotkey.Modifiers, newSettings.BlockHotkey.Key);
@@ -587,38 +579,6 @@ public partial class SettingsWindow : Window
                     new AggregateException(saveError, restoreError));
             }
             throw;
-        }
-    }
-
-    internal static async Task SaveWithHotkeysAsync(IHotkeyBroker broker, AppSettings current,
-        AppSettings proposed, Func<Task> persist)
-    {
-        // A window can close and reopen while its previous save is still writing.
-        if (!SaveGate.Wait(0)) throw new InvalidOperationException("设置正在保存，请稍后再试。");
-        try
-        {
-            var oldWord = new HotkeyCombo(current.WordHotkey.Modifiers, current.WordHotkey.Key);
-            var oldBlock = new HotkeyCombo(current.BlockHotkey.Modifiers, current.BlockHotkey.Key);
-            var registration = broker.TryUpdateHotkeys(proposed.WordHotkey, proposed.BlockHotkey);
-            if (!registration.IsSuccess)
-                throw new InvalidOperationException($"无法注册快捷键。{registration.ErrorMessage}");
-
-            try
-            {
-                await persist();
-            }
-            catch (Exception error)
-            {
-                var rollback = broker.TryUpdateHotkeys(oldWord, oldBlock);
-                if (!rollback.IsSuccess)
-                    throw new InvalidOperationException($"写入设置失败，原快捷键恢复失败。{rollback.ErrorMessage}", error);
-                throw;
-            }
-            current.ApplyFrom(proposed);
-        }
-        finally
-        {
-            SaveGate.Release();
         }
     }
 

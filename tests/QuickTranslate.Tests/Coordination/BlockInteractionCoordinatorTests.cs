@@ -10,12 +10,98 @@ using QuickTranslate.Core.Options;
 using QuickTranslate.Core.Selection;
 using QuickTranslate.Core.Translation;
 using QuickTranslate.Infrastructure.Coordination;
+using QuickTranslate.Tests.Infrastructure;
 using Xunit;
 
 namespace QuickTranslate.Tests.Coordination;
 
 public class BlockInteractionCoordinatorTests
 {
+    [Fact]
+    public async Task DismissedStream_IsCancelledAndLateTimeoutDoesNotShowError()
+    {
+        var (coord, popup, translator, _, interaction) = StartStreamingBlock();
+        using (coord)
+        {
+            await translator.FirstChunkSent.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            var operation = Assert.IsType<BlockInteractionCoordinator.OperationSlot>(coord.CurrentSlot);
+            Assert.Equal(operation.Id, popup.StreamingOperationId);
+            int oldHideCount = popup.HideAllCount;
+            popup.RaiseDismissed(Guid.NewGuid());
+            Assert.Same(operation, coord.CurrentSlot);
+
+            popup.RaiseDismissed(operation.Id);
+            Assert.True(operation.Token.IsCancellationRequested);
+            Assert.Null(coord.CurrentSlot);
+            Assert.Equal(AppState.Idle, coord.State);
+            Assert.Equal(oldHideCount, popup.HideAllCount);
+            translator.FinishWithTimeout.TrySetResult();
+            await interaction.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(0, popup.ShowErrorCount);
+        }
+    }
+
+    [Fact]
+    public async Task BlockDebugLogs_KeepGeometryWithoutRecognizedText()
+    {
+        var (coord, popup, translator, logs, interaction) = StartStreamingBlock();
+        using (coord)
+        {
+            await translator.FirstChunkSent.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            translator.FinishWithTimeout.TrySetResult();
+            await interaction.WaitAsync(TimeSpan.FromSeconds(3));
+
+            Assert.Contains(logs, entry => entry.Message.StartsWith("BlockSelect:", StringComparison.Ordinal));
+            Assert.DoesNotContain(logs, entry => entry.Message.Contains(BlockTextSentinel, StringComparison.Ordinal));
+            Assert.Equal(1, popup.ShowErrorCount);
+        }
+    }
+
+    private const string BlockTextSentinel = "QT_OCR_BLOCK_SYNTHETIC_SENTINEL";
+
+    private static (BlockInteractionCoordinator Coordinator, FakeBlockPopupService Popup,
+        StreamingTimeoutRouter Router, List<SpyLogEntry> Logs, Task Interaction) StartStreamingBlock()
+    {
+        var cursor = new FakeCursorService { CursorPos = new PhysicalPoint(150, 130) };
+        var monitors = new FakeMonitorService();
+        var region = new PhysicalRect(0, 0, 1200, 720);
+        var capture = new FakeScreenCapture { CaptureAroundFunc = (_, _) => FakeScreenCapture.CreateFrame(region, monitors.Primary.Id) };
+        var ocr = new FakeOcrEngine();
+        var line = new OcrLine(new PhysicalRect(100, 120, 300, 20), Array.Empty<OcrWord>(), BlockTextSentinel);
+        var timings = new OcrTimings(TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero);
+        ocr.QueuedResults.Enqueue(new OcrLayoutResult(region, [line], timings, DateTimeOffset.UtcNow));
+        var settings = Options.Create(new AppSettings { TargetLanguage = "zh-CN" });
+        var retry = new BlockRetryCoordinator(capture, ocr, new DefaultBlockSelector(), monitors, settings);
+        var popup = new FakeBlockPopupService();
+        var translator = new StreamingTimeoutRouter();
+        var logs = new List<SpyLogEntry>();
+        var coord = new BlockInteractionCoordinator(cursor, monitors, retry, new FakeOverlayService(), popup,
+            translator, settings, new SpyLogger<BlockInteractionCoordinator>(logs), new FakeEscHook());
+        return (coord, popup, translator, logs, coord.RunBlockPipelineAsync());
+    }
+
+    private sealed class StreamingTimeoutRouter : ITranslationRouter
+    {
+        public TaskCompletionSource FirstChunkSent { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource FinishWithTimeout { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<TranslationResult> TranslateWordAsync(string word, string targetLang, CancellationToken ct = default)
+            => throw new NotSupportedException();
+
+        public Task<TranslationResult> TranslateBlockAsync(string blockText, string targetLang, CancellationToken ct = default)
+            => throw new NotSupportedException();
+
+        public async Task<TranslationResult> TranslateBlockStreamAsync(
+            string blockText, string targetLang, Action<string>? onChunk = null, CancellationToken ct = default)
+        {
+            onChunk?.Invoke("first chunk");
+            FirstChunkSent.SetResult();
+            // Simulate a provider returning a failure concurrently with cancellation.
+            using var registration = ct.Register(() => FinishWithTimeout.TrySetResult());
+            await FinishWithTimeout.Task.ConfigureAwait(false);
+            throw new TranslationException(TranslationErrorCode.Timeout, "Synthetic timeout");
+        }
+    }
+
     private static void ForceSetState(BlockInteractionCoordinator coord, AppState state, out BlockInteractionCoordinator.OperationSlot slot)
     {
         slot = new BlockInteractionCoordinator.OperationSlot(Guid.NewGuid(), new CancellationTokenSource(), state);

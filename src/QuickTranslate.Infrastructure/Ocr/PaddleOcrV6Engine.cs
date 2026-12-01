@@ -13,6 +13,7 @@ using QuickTranslate.Core.Capture;
 using QuickTranslate.Core.Geometry;
 using QuickTranslate.Core.Ocr;
 using QuickTranslate.Core.Options;
+using QuickTranslate.Core.Selection;
 using QuickTranslate.Infrastructure.AppData;
 using QuickTranslate.Infrastructure.Services;
 
@@ -59,6 +60,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     private readonly object _recCacheLock = new();
     private Bitmap? _recCacheBitmap;
     private PhysicalRect _recCacheRegion;
+    private IReadOnlyList<PhysicalRect>? _recCacheWordDetections;
     private DateTime _recCacheAtUtc;
     private List<RecLineCacheEntry>? _recCache;
     // 最近一次 RecognizeAsync 的行级缓存命中数（供回归测试断言，非线程安全仅作诊断）
@@ -120,17 +122,20 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     /// token/片段是否为合理词，防止正常单词被字距缝隙拦腰切断（如 commit→com|mit）。
     /// null = 不做词汇佐证（保持纯几何判定）。</summary>
     private readonly Func<string, bool>? _isPlausibleWord;
+    private readonly IWordSelector _wordSelector;
 
     public PaddleOcrV6Engine(
         IOptions<AppSettings> settings,
         IAppDataProvider appDataProvider,
         ILogger<PaddleOcrV6Engine> logger,
         Func<string, bool>? isPlausibleWord = null,
-        ModelVersionVerifier? modelVerifier = null)
+        ModelVersionVerifier? modelVerifier = null,
+        IWordSelector? wordSelector = null)
     {
         _settings = settings;
         _logger = logger;
         _isPlausibleWord = isPlausibleWord;
+        _wordSelector = wordSelector ?? new WordSelector(new DefaultWordBoxResolver());
         _modelVerifier = modelVerifier ?? new ModelVersionVerifier(appDataProvider, logger: Microsoft.Extensions.Logging.Abstractions.NullLogger<ModelVersionVerifier>.Instance);
 
         _cpuInitTask = new Lazy<Task<InferenceSessionsHolder>>(
@@ -177,7 +182,8 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         }
     }
 
-    private bool TryGetRecLineCache(Bitmap bitmap, PhysicalRect region, PhysicalRect box, out RecLineCacheEntry? entry)
+    private bool TryGetRecLineCache(Bitmap bitmap, PhysicalRect region, PhysicalRect box,
+        IReadOnlyList<PhysicalRect>? wordDetections, out RecLineCacheEntry? entry)
     {
         lock (_recCacheLock)
         {
@@ -185,6 +191,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             if (_recCacheBitmap == null
                 || !ReferenceEquals(_recCacheBitmap, bitmap)
                 || _recCacheRegion != region
+                || !ReferenceEquals(_recCacheWordDetections, wordDetections)
                 || _recCache == null
                 || (DateTime.UtcNow - _recCacheAtUtc).TotalSeconds > DetCacheTtlSeconds)
             {
@@ -193,7 +200,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
 
             foreach (var e in _recCache)
             {
-                if (BoxIou(box, e.Box) >= RecCacheMinIou)
+                if (MatchesRecCacheBox(box, e.Box, exactBox: wordDetections != null))
                 {
                     entry = e;
                     return true;
@@ -203,15 +210,18 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         }
     }
 
-    private void SetRecLineCache(Bitmap bitmap, PhysicalRect region, PhysicalRect box, RecLineCacheEntry entry)
+    private void SetRecLineCache(Bitmap bitmap, PhysicalRect region,
+        IReadOnlyList<PhysicalRect>? wordDetections, RecLineCacheEntry entry)
     {
         lock (_recCacheLock)
         {
             // 帧换代 → 清空重建（与 det 缓存同生命周期策略）
-            if (!ReferenceEquals(_recCacheBitmap, bitmap) || _recCacheRegion != region)
+            if (!ReferenceEquals(_recCacheBitmap, bitmap) || _recCacheRegion != region ||
+                !ReferenceEquals(_recCacheWordDetections, wordDetections))
             {
                 _recCacheBitmap = bitmap;
                 _recCacheRegion = region;
+                _recCacheWordDetections = wordDetections;
                 _recCache = new List<RecLineCacheEntry>();
                 _recCacheAtUtc = DateTime.UtcNow;
             }
@@ -226,7 +236,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             // 同行（IoU 容差内）更新而非重复追加
             for (int i = 0; i < _recCache.Count; i++)
             {
-                if (BoxIou(box, _recCache[i].Box) >= RecCacheMinIou)
+                if (MatchesRecCacheBox(entry.Box, _recCache[i].Box, exactBox: wordDetections != null))
                 {
                     _recCache[i] = entry;
                     return;
@@ -235,6 +245,9 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             _recCache.Add(entry);
         }
     }
+
+    private static bool MatchesRecCacheBox(PhysicalRect box, PhysicalRect cachedBox, bool exactBox)
+        => box == cachedBox || (!exactBox && BoxIou(box, cachedBox) >= RecCacheMinIou);
 
     /// <summary>
     /// 计算 det 输入裁剪区（帧局部坐标）：有焦点带时取带 ± 20% 帧高边距，
@@ -641,16 +654,19 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     public Task<OcrLayoutResult> RecognizeAsync(ScreenFrame frame, PhysicalRect? focusBand, CancellationToken ct = default, bool forceCpu = false)
         => RecognizeWithGateAsync(frame, focusBand, forceCpu, explicitRectangle: false, ct);
 
+    public Task<OcrLayoutResult> RecognizeWordAsync(ScreenFrame frame, PhysicalPoint anchor, PhysicalRect focusBand, CancellationToken ct = default)
+        => RecognizeWithGateAsync(frame, focusBand, forceCpu: true, explicitRectangle: false, ct, anchor);
+
     public Task<OcrLayoutResult> RecognizeSelectionAsync(ScreenFrame frame, CancellationToken ct = default)
         => RecognizeWithGateAsync(frame, null, forceCpu: false, explicitRectangle: true, ct);
 
     private async Task<OcrLayoutResult> RecognizeWithGateAsync(ScreenFrame frame, PhysicalRect? focusBand,
-        bool forceCpu, bool explicitRectangle, CancellationToken ct)
+        bool forceCpu, bool explicitRectangle, CancellationToken ct, PhysicalPoint? wordAnchor = null)
     {
         try
         {
             using var lease = await _operationGate.EnterAsync(ct).ConfigureAwait(false);
-            return await RecognizeCoreAsync(frame, focusBand, forceCpu, explicitRectangle, ct).ConfigureAwait(false);
+            return await RecognizeCoreAsync(frame, focusBand, forceCpu, explicitRectangle, ct, wordAnchor).ConfigureAwait(false);
         }
         catch (OperationCanceledException oce)
         {
@@ -659,7 +675,8 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     }
 
     private async Task<OcrLayoutResult> RecognizeCoreAsync(ScreenFrame frame, PhysicalRect? focusBand,
-        bool forceCpu, bool explicitRectangle, CancellationToken ct)
+        bool forceCpu, bool explicitRectangle, CancellationToken ct, PhysicalPoint? wordAnchor = null,
+        OcrTimings? anchorPassTimings = null)
     {
         bool attemptedDml = false;
         try
@@ -778,12 +795,18 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             // 焦点带过滤：只识别与焦点带垂直相交的行。
             // Block 截图含大量与目标句子无关的行（工具栏/侧栏/远处代码），全部识别既慢
             // （每行 rec ~100ms）又给块选择引入噪声。焦点带由调用方按光标位置 ± 若干行高给出。
+            // Word geometry depends on neighboring rows and therefore on this exact detection result.
+            // Using the original list as the cache key also includes neighbors outside the focus band.
+            var wordDetections = wordAnchor.HasValue || anchorPassTimings is not null ? detBoxes : null;
             int recognizedTotal = detBoxes.Count;
             detBoxes = OcrRegionSelector.FilterByFocusBand(detBoxes, frame.Region, focusBand);
             if (focusBand.HasValue && _logger.IsEnabled(LogLevel.Debug))
                 _logger.LogDebug("FocusBand: kept {Kept}/{Total} lines band={Band}",
                     detBoxes.Count, recognizedTotal, focusBand.Value);
 
+            int anchorLine = wordAnchor is { } anchor && detBoxes.Count > 1
+                ? OcrRegionSelector.FindUniqueAnchorLine(detBoxes, frame.Region, anchor)
+                : -1;
             ct.ThrowIfCancellationRequested();
 
             // ===== CLASSIFIER + RECOGNIZER (per box) =====
@@ -814,10 +837,11 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                 for (int lineIdx = 0; lineIdx < detBoxes.Count; lineIdx++)
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (anchorLine >= 0 && lineIdx != anchorLine) continue;
                     var box = detBoxes[lineIdx];
 
                     // 行级缓存命中：文本/词框/置信度整体复用，跳过 cls+rec+词框切分
-                    if (TryGetRecLineCache(frame.Bitmap, frame.Region, box, out var cachedEntry))
+                    if (TryGetRecLineCache(frame.Bitmap, frame.Region, box, wordDetections, out var cachedEntry))
                     {
                         recCacheHits++;
                         var ce = cachedEntry!;
@@ -963,7 +987,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                         if (cacheText == null)
                         {
                             // 空结果同样入缓存：避免带扩展重试时空行再跑一遍 rec
-                            SetRecLineCache(frame.Bitmap, frame.Region, item.Box,
+                            SetRecLineCache(frame.Bitmap, frame.Region, wordDetections,
                                 new RecLineCacheEntry(item.Box, null, Array.Empty<OcrWord>(), "none", item.ClsAngle, recConfidence, item.RecBox));
                             continue;
                         }
@@ -974,9 +998,27 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                         // 3) 加权比例法兜底（字符区间估计，置信度最低）。
                         IReadOnlyList<OcrWord> words;
                         string wordStrategy;
-                        if (ProjectionWordSegmenter.TrySegmentOrConstrained(
-                                item.BaseSource, recText, item.RecBox, frame.Region, item.ClsNeedRotate, item.LineIdx,
-                                _isPlausibleWord, out var segWords, out var segDetail))
+                        var segmentationBox = wordDetections != null && !item.ClsNeedRotate
+                            ? OcrRegionSelector.ClipWordGeometryToParallelRow(wordDetections, item.Box, item.RecBox)
+                            : item.RecBox;
+                        using var segmentationBitmap = segmentationBox != item.RecBox
+                            ? CropBitmap(item.BaseSource, new PhysicalRect(0, segmentationBox.Y - item.RecBox.Y,
+                                segmentationBox.Width, segmentationBox.Height))
+                            : null;
+                        if (segmentationBitmap == null) segmentationBox = item.RecBox;
+
+                        bool hasSegments = ProjectionWordSegmenter.TrySegmentOrConstrained(
+                            segmentationBitmap ?? item.BaseSource, recText, segmentationBox, frame.Region,
+                            item.ClsNeedRotate, item.LineIdx, _isPlausibleWord, out var segWords, out var segDetail);
+                        if (!hasSegments && segmentationBitmap != null)
+                        {
+                            // Preserve the original segmentation fallback if the narrower band has no usable ink.
+                            segmentationBox = item.RecBox;
+                            hasSegments = ProjectionWordSegmenter.TrySegmentOrConstrained(
+                                item.BaseSource, recText, segmentationBox, frame.Region,
+                                item.ClsNeedRotate, item.LineIdx, _isPlausibleWord, out segWords, out segDetail);
+                        }
+                        if (hasSegments)
                         {
                             words = segWords;
                             wordStrategy = segDetail == "constrained" ? "constrained" : $"projection({segDetail})";
@@ -989,9 +1031,9 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                             words = BuildWords(recText, lineScreenBox, item.LineIdx);
                             wordStrategy = "proportional";
                         }
-                        lineResults[item.LineIdx] = (recText, words, wordStrategy, item.ClsAngle, recConfidence, item.RecBox);
-                        SetRecLineCache(frame.Bitmap, frame.Region, item.Box,
-                            new RecLineCacheEntry(item.Box, recText, words, wordStrategy, item.ClsAngle, recConfidence, item.RecBox));
+                        lineResults[item.LineIdx] = (recText, words, wordStrategy, item.ClsAngle, recConfidence, segmentationBox);
+                        SetRecLineCache(frame.Bitmap, frame.Region, wordDetections,
+                            new RecLineCacheEntry(item.Box, recText, words, wordStrategy, item.ClsAngle, recConfidence, segmentationBox));
                     }
                 }
             }
@@ -1027,10 +1069,9 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
 
                 if (_logger.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Debug))
                 {
-                    // 逐词明细（文本+屏幕绝对框）：定位"检测/选取位置不准"的关键证据。
-                    // Debug 关闭时零开销（IsEnabled 守卫，字符串不构建）；非 Debug 不分配 object[]。
+                    // Keep geometry and length available for diagnosis without logging recognized content.
                     var detail = string.Join(" | ",
-                        res.Words.Select(w => $"'{w.Text}'({w.Box.X},{w.Box.Y} {w.Box.Width}x{w.Box.Height})"));
+                        res.Words.Select(w => $"len={w.Text.Length}({w.Box.X},{w.Box.Y} {w.Box.Width}x{w.Box.Height})"));
                     _logger.LogDebug(
                         "WordBox: strategy={Strategy} words={Count} confidence={Confidence:F3} line={Idx} lineBox=({X},{Y} {W}x{H}) detail=[{Detail}]",
                         res.Strategy, res.Words.Count, res.Confidence, lineIdx,
@@ -1063,11 +1104,11 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             sw.Stop();
 
             var timings = new OcrTimings(
-                preprocess,
-                detectorElapsed,
-                classifierTotal,
-                recognizerTotal,
-                postprocessElapsed);
+                preprocess + (anchorPassTimings?.Preprocess ?? TimeSpan.Zero),
+                detectorElapsed + (anchorPassTimings?.Detector ?? TimeSpan.Zero),
+                classifierTotal + (anchorPassTimings?.Classifier ?? TimeSpan.Zero),
+                recognizerTotal + (anchorPassTimings?.Recognizer ?? TimeSpan.Zero),
+                postprocessElapsed + (anchorPassTimings?.Postprocess ?? TimeSpan.Zero));
 
             var result = new OcrLayoutResult(
                 frame.Region,
@@ -1078,6 +1119,19 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                 DpiY: 96,
                 EngineName: EngineName,
                 FromCache: false);
+
+            if (anchorLine >= 0 && wordAnchor is { } wordPoint)
+            {
+                ct.ThrowIfCancellationRequested();
+                var selection = _wordSelector.SelectWord(result, wordPoint);
+                // Exact word hits outrank nearby words. Otherwise keep the complete
+                // focus band and reuse detection and the recognized anchor line.
+                if (selection.NoTextFound || !selection.Box.Contains(wordPoint))
+                {
+                    return await RecognizeCoreAsync(frame, focusBand, forceCpu: true, explicitRectangle: false, ct,
+                        anchorPassTimings: timings).ConfigureAwait(false);
+                }
+            }
 
             _logger.LogInformation(
                 "OCR finished: Engine={EngineName} Lines={LineCount} PreprocessMs={PreprocessMs} DetectorMs={DetectorMs} ClassifierMs={ClassifierMs} RecognizerMs={RecognizerMs} PostprocessMs={PostprocessMs}",
@@ -1123,6 +1177,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         lock (_recCacheLock)
         {
             _recCacheBitmap = null;
+            _recCacheWordDetections = null;
             _recCache = null;
         }
     }

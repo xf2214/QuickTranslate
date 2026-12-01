@@ -13,6 +13,68 @@ namespace QuickTranslate.Tests.Coordination;
 public class BlockDragCoordinatorTests
 {
     [Theory]
+    [InlineData("release")]
+    [InlineData("timer")]
+    [InlineData("tap")]
+    public async Task BlockInputReturnsWhileWarmOcrIsExecuting(string entryPoint)
+    {
+        using var coord = CreateCoordinator(out var cursor, out var monitors, out var capture, out var ocr,
+            out _, out _, out _, out var translator, out var esc, out var broker);
+        var region = new PhysicalRect(0, 120, 1200, 720);
+        var anchor = new PhysicalPoint(50, 480);
+        var line = MakeLine(10, 470, 200, 20, "synthetic anchor");
+        var layout = FakeOcrEngine.CreateResult(region) with { Lines = [line] };
+        var release = new PhysicalPoint(50, 870);
+        var enteredRecognition = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowRecognition = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inputReturned = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        capture.CaptureAroundFunc = (_, _) => FakeScreenCapture.CreateFrame(region, monitors.Primary.Id);
+        ocr.BeforeRecognition = () =>
+        {
+            enteredRecognition.TrySetResult();
+            allowRecognition.Task.GetAwaiter().GetResult();
+        };
+
+        if (entryPoint != "tap")
+        {
+            coord.SetDragStateForTest(layout, anchor, line.Box, monitors.Primary.Id, 96, 96);
+            coord.HandleHoldStartForTest(anchor);
+        }
+        cursor.CursorPos = entryPoint == "tap" ? anchor : release;
+
+        var input = Task.Run(() =>
+        {
+            if (entryPoint == "release")
+                broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.End, releasePoint: release);
+            var operation = entryPoint switch
+            {
+                "tap" => coord.RunBlockPipelineAsync(),
+                "timer" => coord.TriggerDragTickAsync(),
+                _ => Task.CompletedTask
+            };
+            inputReturned.TrySetResult(operation);
+        });
+
+        try
+        {
+            await enteredRecognition.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await inputReturned.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            esc.RaiseEscPressed();
+            Assert.True(ocr.LastRecognitionToken.IsCancellationRequested);
+            Assert.Equal(AppState.Idle, coord.State);
+        }
+        finally
+        {
+            allowRecognition.TrySetResult();
+            ocr.RecognizeTcs.TrySetResult(layout);
+            await input.WaitAsync(TimeSpan.FromSeconds(5));
+            esc.RaiseEscPressed();
+            await (await inputReturned.Task.WaitAsync(TimeSpan.FromSeconds(5))).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        Assert.Equal(0, translator.TranslateBlockCount);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task HoldReleaseBeforeOcrCompletes_UsesFrozenCursorAndKeepsSameOperation(bool hasReleaseSnapshot)
@@ -140,6 +202,57 @@ public class BlockDragCoordinatorTests
         Assert.Equal(updates, overlay.UpdateCount);
         Assert.Equal(AppState.Idle, coord.State);
         Assert.True(ocr.LastRecognitionToken.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
+    public async Task ReleaseBeyondInitialCapture_WaitsForExpansionAndRetainsInitialRowsOnFailure(
+        bool upward, bool timerTicked, bool expansionFailed)
+    {
+        using var coord = CreateCoordinator(out var cursor, out var monitors, out var capture, out var ocr,
+            out _, out var overlay, out var popup, out var translator, out _, out var broker);
+        var initial = new PhysicalRect(0, 120, 1200, 720);
+        var expanded = new PhysicalRect(0, 0, 1200, 1080);
+        var anchor = new PhysicalPoint(50, 480);
+        var release = new PhysicalPoint(50, upward ? 90 : 870);
+        var anchorLine = MakeLine(10, 470, 200, 20, "anchor");
+        var newLine = MakeLine(10, upward ? 90 : 870, 200, 20, "expanded");
+        var timings = new OcrTimings(TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero);
+        coord.SetDragStateForTest(new OcrLayoutResult(initial, new[] { anchorLine }, timings, DateTimeOffset.UtcNow),
+            anchor, anchorLine.Box, monitors.Primary.Id, 96, 96);
+        coord.HandleHoldStartForTest(anchor);
+        var slot = coord.CurrentSlot;
+        capture.CaptureAroundFunc = (_, _) => FakeScreenCapture.CreateFrame(expanded, monitors.Primary.Id);
+        cursor.CursorPos = release;
+
+        Task expansion = timerTicked ? coord.TriggerDragTickAsync() : Task.CompletedTask;
+        if (timerTicked)
+            await ocr.RecognitionStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        cursor.CursorPos = new PhysicalPoint(50, 480);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.End, releasePoint: release);
+
+        Assert.Equal(0, translator.TranslateBlockCount);
+        Assert.Same(slot, coord.CurrentSlot);
+        await ocr.RecognitionStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        OcrLine[] lines = expansionFailed ? [anchorLine] : upward ? [newLine, anchorLine] : [anchorLine, newLine];
+        string expectedText = string.Join("\n", lines.Select(line => line.Text));
+        translator.TranslateBlockTcs.SetResult(FakeTranslationRouter.CreateResult(expectedText, "zh-CN") with { FromCache = true });
+        if (expansionFailed)
+            ocr.RecognizeTcs.SetException(OcrException.ModelLoadFailed());
+        else
+            ocr.RecognizeTcs.SetResult(new OcrLayoutResult(expanded, lines, timings, DateTimeOffset.UtcNow));
+        await expansion.WaitAsync(TimeSpan.FromSeconds(2));
+        await translator.BlockTranslationStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        for (int i = 0; i < 100 && popup.ShowCount == 0; i++) await Task.Delay(10);
+
+        Assert.Equal(1, capture.CaptureAroundCount);
+        Assert.Equal(1, translator.TranslateBlockCount);
+        Assert.Equal(expectedText, Assert.Single(popup.ShowCalls).Block.BlockText);
+        Assert.Equal(UnionOf(lines), overlay.ShowCalls.Last().Box);
     }
 
     private static OcrLine MakeLine(int x, int y, int w, int h, string text)

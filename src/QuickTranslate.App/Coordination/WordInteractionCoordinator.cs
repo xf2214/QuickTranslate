@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using QuickTranslate.Core.Abstractions;
+using QuickTranslate.Core.Capture;
 using QuickTranslate.Core.Geometry;
 using QuickTranslate.Core.Ocr;
 using QuickTranslate.Core.Options;
@@ -59,7 +60,7 @@ public class WordInteractionCoordinator : IInteractionCoordinator
     // 运行时经 DpiScale.Px 按 monitorInfo.DpiY 缩放后再使用，否则首捕范围/焦点带偏小
     private const int EstimatedLineHeight = 20;
     private const double AvgWordWidthPerLineHeight = 0.62;
-    // 96-DPI 基准触边判定裕度（物理像素），运行时按 DpiX 缩放
+    // 96-DPI 基准触边判定裕度（物理像素），运行时按各轴 DPI 缩放
     private const int EdgeClipMargin = 10;
 
     // 首捕宽度系数：估行高 20px 对大字号/网页标题严重偏小（日志实测行框 30-38px），
@@ -195,7 +196,9 @@ public class WordInteractionCoordinator : IInteractionCoordinator
             // 高 DPI 屏：96-DPI 基准常量按监视器 DPI 缩放，保证首捕范围/焦点带/触边裕度的
             // 逻辑大小与 96-DPI 屏一致（96 DPI 下缩放系数为 1，行为不变）
             int estLineHeight = DpiScale.Px(EstimatedLineHeight, dpiY);
-            int clipMargin = DpiScale.Px(EdgeClipMargin, dpiX);
+            int clipMarginX = DpiScale.Px(EdgeClipMargin, dpiX);
+            int clipMarginY = DpiScale.Px(EdgeClipMargin, dpiY);
+            var monitorBounds = monitorInfo.Bounds;
 
             SelectionResult sel;
             PhysicalSize? retrySize = null;
@@ -216,10 +219,7 @@ public class WordInteractionCoordinator : IInteractionCoordinator
                     _overlayService.Show(firstFrame.Region, mid, dpiX, dpiY, preview: true);
                     SetState(newSlot, AppState.Ocr);
                 });
-                // 焦点带限定：取词只用光标所在行，带外行不跑 rec（扩抓后行多时收益显著）
-                // 单词链路恒走 CPU：即使大面积/高DPI/UseHardwareAcceleration=true 也不进 DML
-                var ocr = await _ocrEngine.RecognizeAsync(
-                    firstFrame, WordFocusBand(cursor, estLineHeight, firstFrame.Region), newSlot.Token, forceCpu: true).ConfigureAwait(false);
+                var ocr = await RecognizeWordInBackgroundAsync(firstFrame, cursor, estLineHeight, newSlot.Token).ConfigureAwait(false);
                 if (IsStaleOrCanceled(newSlot)) return;
 
                 Commit(newSlot, () => SetState(newSlot, AppState.Selecting));
@@ -234,24 +234,26 @@ public class WordInteractionCoordinator : IInteractionCoordinator
                 //      选择器退而选了邻近词（段落首尾常见：首词/末词贴截图边缘），扩大后重抓。
                 // 扩大策略：触边方向尺寸翻倍（未识别到则双向翻倍），并以实际行高重算尺寸为下限，
                 // 保证重抓范围只增不减（旧实现小字号时重算尺寸反而更小，截断永远修不好）。
-                int anchorLineHeight = GetLineHeightAtAnchor(ocr, cursor) ?? estLineHeight;
-                bool clipped = !sel.NoTextFound && TouchesCaptureEdge(sel.Box, captureRegion.Value, clipMargin);
-                bool offCursor = !sel.NoTextFound && CursorOffSelection(sel.Box, cursor, anchorLineHeight);
-                bool nearLineTouchesH = !sel.NoTextFound && LineNearCursorTouchesEdge(ocr, cursor, captureRegion.Value, horizontal: true, clipMargin);
-                bool nearLineTouchesV = !sel.NoTextFound && LineNearCursorTouchesEdge(ocr, cursor, captureRegion.Value, horizontal: false, clipMargin);
-                bool offCursorWithClippedAnchorLine = offCursor && (nearLineTouchesH || nearLineTouchesV);
-                if (clipped || sel.NoTextFound || offCursorWithClippedAnchorLine)
+                var region = firstFrame.Region;
+                var anchorLine = GetLineAtAnchor(ocr, cursor);
+                int anchorLineHeight = anchorLine?.Box.Height ?? estLineHeight;
+                bool expandW = sel.NoTextFound || TouchesHorizontalEdge(sel.Box, region, monitorBounds, clipMarginX);
+                bool expandH = sel.NoTextFound || TouchesVerticalEdge(sel.Box, region, monitorBounds, clipMarginY);
+                if (!sel.NoTextFound && anchorLine != null && CursorOffSelection(sel.Box, cursor, anchorLineHeight))
+                {
+                    expandW |= TouchesHorizontalEdge(anchorLine.Box, region, monitorBounds, clipMarginX);
+                    expandH |= TouchesVerticalEdge(anchorLine.Box, region, monitorBounds, clipMarginY);
+                }
+                if (expandW || expandH)
                 {
                     if (_logger.IsEnabled(LogLevel.Debug))
                         _logger.LogDebug(
-                            "WordRetry: reason clipped={Clipped} noText={NoText} offCursor={Off}(nearLineH={H},nearLineV={V})",
-                            clipped, sel.NoTextFound, offCursorWithClippedAnchorLine, nearLineTouchesH, nearLineTouchesV);
+                            "WordRetry: expandWidth={ExpandWidth} expandHeight={ExpandHeight} noText={NoText}",
+                            expandW, expandH, sel.NoTextFound);
                     var computed = WordCaptureSize(anchorLineHeight);
-                    bool expandW = sel.NoTextFound || TouchesHorizontalEdge(sel.Box, captureRegion.Value, clipMargin) || (offCursor && nearLineTouchesH);
-                    bool expandH = sel.NoTextFound || TouchesVerticalEdge(sel.Box, captureRegion.Value, clipMargin) || (offCursor && nearLineTouchesV);
                     retrySize = new PhysicalSize(
-                        Math.Max(expandW ? captureRegion.Value.Width * 2 : captureRegion.Value.Width, computed.Width),
-                        Math.Max(expandH ? captureRegion.Value.Height * 2 : captureRegion.Value.Height, computed.Height));
+                        Math.Max(expandW ? region.Width * 2 : region.Width, computed.Width),
+                        Math.Max(expandH ? region.Height * 2 : region.Height, computed.Height));
                     retryLineHeight = Math.Max(estLineHeight, anchorLineHeight);
                 }
             }
@@ -264,14 +266,13 @@ public class WordInteractionCoordinator : IInteractionCoordinator
 
                 Commit(newSlot, () => _overlayService.Show(retryFrame.Region, mid, dpiX, dpiY, preview: true));
 
-                var retryOcr = await _ocrEngine.RecognizeAsync(
-                    retryFrame, WordFocusBand(cursor, retryLineHeight, retryFrame.Region), newSlot.Token, forceCpu: true).ConfigureAwait(false);
+                var retryOcr = await RecognizeWordInBackgroundAsync(retryFrame, cursor, retryLineHeight, newSlot.Token).ConfigureAwait(false);
                 if (IsStaleOrCanceled(newSlot)) return;
 
                 var retrySelection = _wordSelector.SelectWord(retryOcr, cursor, null);
                 LogWordSelection(retrySelection, cursor, dpiX, dpiY, retryOcr.Lines.Count, retryFrame.Region, "retry");
                 if (IsStaleOrCanceled(newSlot)) return;
-                if (sel.NoTextFound || !retrySelection.NoTextFound)
+                if (ShouldUseRecapturedWord(sel, retrySelection, cursor, captureRegion.Value))
                 {
                     sel = retrySelection;
                     captureRegion = retryFrame.Region;
@@ -435,8 +436,8 @@ public class WordInteractionCoordinator : IInteractionCoordinator
         if (!sel.NoTextFound)
         {
             _logger.LogDebug(
-                "WordSelect[{Phase}]: Text='{Text}' Box=({X},{Y},{W}x{H}) Cursor=({CX},{CY}) DPI=({DX},{DY}) Lines={LC} Capture={CR}",
-                phase, sel.Text, sel.Box.X, sel.Box.Y, sel.Box.Width, sel.Box.Height,
+                "WordSelect[{Phase}]: Length={Length} Box=({X},{Y},{W}x{H}) Cursor=({CX},{CY}) DPI=({DX},{DY}) Lines={LC} Capture={CR}",
+                phase, sel.Text?.Length ?? 0, sel.Box.X, sel.Box.Y, sel.Box.Width, sel.Box.Height,
                 cursor.X, cursor.Y, dpiX, dpiY, lineCount, capture);
         }
         else
@@ -447,21 +448,35 @@ public class WordInteractionCoordinator : IInteractionCoordinator
         }
     }
 
-    private static bool TouchesCaptureEdge(PhysicalRect box, PhysicalRect region, int margin)
+    private static bool TouchesHorizontalEdge(PhysicalRect box, PhysicalRect region, PhysicalRect bounds, int margin)
     {
-        return TouchesHorizontalEdge(box, region, margin) || TouchesVerticalEdge(box, region, margin);
+        return (region.Left > bounds.Left && box.Left - region.Left < margin) ||
+               (region.Right < bounds.Right && region.Right - box.Right < margin);
     }
 
-    private static bool TouchesHorizontalEdge(PhysicalRect box, PhysicalRect region, int margin)
+    private static bool TouchesVerticalEdge(PhysicalRect box, PhysicalRect region, PhysicalRect bounds, int margin)
     {
-        return box.Left - region.Left < margin ||
-               region.Right - box.Right < margin;
+        return (region.Top > bounds.Top && box.Top - region.Top < margin) ||
+               (region.Bottom < bounds.Bottom && region.Bottom - box.Bottom < margin);
     }
 
-    private static bool TouchesVerticalEdge(PhysicalRect box, PhysicalRect region, int margin)
+    private static bool ShouldUseRecapturedWord(SelectionResult first, SelectionResult retry, PhysicalPoint cursor,
+        PhysicalRect firstCapture)
     {
-        return box.Top - region.Top < margin ||
-               region.Bottom - box.Bottom < margin;
+        if (first.NoTextFound) return true;
+        if (retry.NoTextFound) return false;
+
+        if (retry.Box.Contains(cursor) || RectDistance(cursor, retry.Box) < RectDistance(cursor, first.Box))
+            return true;
+
+        // 边缘补全允许词框略微偏移。确认新框覆盖原词中心，且过截图边缘的一侧补出了缺失的字母。
+        var firstCenter = new PhysicalPoint(first.Box.X + first.Box.Width / 2, first.Box.Y + first.Box.Height / 2);
+        if (!retry.Box.Contains(firstCenter) || string.IsNullOrEmpty(first.Text) ||
+            string.IsNullOrEmpty(retry.Text) || retry.Text.Length <= first.Text.Length)
+            return false;
+
+        return (retry.Box.Left < firstCapture.Left && retry.Text.EndsWith(first.Text, StringComparison.OrdinalIgnoreCase)) ||
+               (retry.Box.Right > firstCapture.Right && retry.Text.StartsWith(first.Text, StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>
@@ -478,12 +493,11 @@ public class WordInteractionCoordinator : IInteractionCoordinator
     }
 
     /// <summary>
-    /// 离光标最近的 OCR 行是否触碰截图边缘：是则说明光标所在行被截断，
-    /// 光标下的词可能漏检/框偏，值得扩大截图重抓（段落首尾失败的典型特征）。
+    /// 根据物理距离找到用于判断裁剪边缘和估计重抓尺寸的文字行。
     /// </summary>
-    private static bool LineNearCursorTouchesEdge(Core.Ocr.OcrLayoutResult ocr, PhysicalPoint cursor, PhysicalRect region, bool horizontal, int margin)
+    private static OcrLine? GetLineAtAnchor(OcrLayoutResult ocr, PhysicalPoint cursor)
     {
-        Core.Ocr.OcrLine? nearest = null;
+        OcrLine? nearest = null;
         double best = double.MaxValue;
         foreach (var line in ocr.Lines)
         {
@@ -494,11 +508,7 @@ public class WordInteractionCoordinator : IInteractionCoordinator
                 nearest = line;
             }
         }
-        if (nearest == null) return false;
-
-        return horizontal
-            ? TouchesHorizontalEdge(nearest.Box, region, margin)
-            : TouchesVerticalEdge(nearest.Box, region, margin);
+        return nearest;
     }
 
     private static double RectDistance(PhysicalPoint p, PhysicalRect box)
@@ -529,20 +539,13 @@ public class WordInteractionCoordinator : IInteractionCoordinator
     /// 取词语义上只用光标所在行，容差覆盖行高估值误差与光标在行内的垂直位置；
     /// 不带时扩抓后捕获区内所有行都会跑 rec（实测 ~75ms/行），远行永远不会被选中。
     /// </summary>
-    private static PhysicalRect WordFocusBand(PhysicalPoint cursor, int lineHeight, PhysicalRect frameRegion)
+    private Task<OcrLayoutResult> RecognizeWordInBackgroundAsync(ScreenFrame frame, PhysicalPoint cursor,
+        int lineHeight, CancellationToken ct)
     {
         int half = Math.Max(1, (int)Math.Round(lineHeight * 1.5));
-        return new PhysicalRect(frameRegion.X, cursor.Y - half, frameRegion.Width, half * 2);
-    }
-
-    private static int? GetLineHeightAtAnchor(Core.Ocr.OcrLayoutResult ocr, PhysicalPoint anchor)
-    {
-        var containing = ocr.Lines.FirstOrDefault(l => l.Box.Contains(anchor));
-        if (containing != null) return containing.Box.Height;
-        var nearest = ocr.Lines
-            .OrderBy(l => Math.Abs(l.Box.Y + l.Box.Height / 2 - anchor.Y))
-            .FirstOrDefault();
-        return nearest?.Box.Height;
+        var band = new PhysicalRect(frame.Region.X, cursor.Y - half, frame.Region.Width, half * 2);
+        // A warmed ONNX session can compute inline even through a Task-returning API.
+        return Task.Run(() => _ocrEngine.RecognizeWordAsync(frame, cursor, band, ct), ct);
     }
 
     /// <summary>选定框展示后 SelectionAutoHideMs 自动收起（Popup 保留）；新任务/Esc 会取消。</summary>

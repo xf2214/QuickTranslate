@@ -27,6 +27,9 @@ public class WpfBlockPopupService : IBlockPopupService
     private MonitorId _lastMonitorId = MonitorId.Empty;
     private uint _lastDpiX;
     private uint _lastDpiY;
+    private Guid? _shownOperationId;
+
+    public event EventHandler<Guid>? Dismissed;
 
     // 粘性重定位上下文：记录上次放置的锚点/工作区/矩形，供流式增长时同侧延伸
     private PhysicalRect _lastAnchorBox;
@@ -54,9 +57,13 @@ public class WpfBlockPopupService : IBlockPopupService
     /// <summary>弹窗退场即藏选区：关闭按钮/5s 超时/服务收起全经窗口 HideWithFade 触发。</summary>
     private void OnWindowDismissed(object? sender, EventArgs e)
     {
+        var operationId = _shownOperationId;
+        _shownOperationId = null;
         StopGrowthTimer();
         _hasPlacementContext = false;
         _overlayService?.HideAll();
+        if (operationId.HasValue)
+            Dismissed?.Invoke(this, operationId.Value);
     }
 
     private static void RunOnUi(Action a)
@@ -118,23 +125,23 @@ public class WpfBlockPopupService : IBlockPopupService
     public void Show(BlockSelectionResult blockSelection, TranslationResult translation, MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY)
     {
         RunOnUi(() => ShowCore(monitorId, anchorBox, dpiX, dpiY,
-            blockSelection.BlockText, blockSelection.SelectedLines?.Count ?? 0,
+            blockSelection.OperationId, blockSelection.BlockText, blockSelection.SelectedLines?.Count ?? 0,
             completedTranslation: translation.FullTranslation ?? string.Empty));
     }
 
     public void ShowStreamingStart(BlockSelectionResult blockSelection, MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY)
     {
         RunOnUi(() => ShowCore(monitorId, anchorBox, dpiX, dpiY,
-            blockSelection.BlockText, blockSelection.SelectedLines?.Count ?? 0));
+            blockSelection.OperationId, blockSelection.BlockText, blockSelection.SelectedLines?.Count ?? 0));
     }
 
     public void ShowError(MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY, string shortMessage, Guid operationId)
     {
-        RunOnUi(() => ShowCore(monitorId, anchorBox, dpiX, dpiY, null, 0, error: shortMessage));
+        RunOnUi(() => ShowCore(monitorId, anchorBox, dpiX, dpiY, operationId, null, 0, error: shortMessage));
     }
 
     private void ShowCore(MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY,
-        string? sourceText, int sourceLineCount, string? completedTranslation = null, string? error = null)
+        Guid operationId, string? sourceText, int sourceLineCount, string? completedTranslation = null, string? error = null)
     {
         StopGrowthTimer();
         _hasPlacementContext = false;
@@ -175,6 +182,7 @@ public class WpfBlockPopupService : IBlockPopupService
         _lastWorkArea = monitorInfo.WorkArea;
         _lastPlacedRect = physicalRect;
         _hasPlacementContext = true;
+        _shownOperationId = operationId;
 
         bool wasVisible = window.IsVisible;
         WindowPhysicalPlacement.SetPhysicalBounds(window, physicalRect, dpiX, dpiY, topmost: false, showIfHidden: true);
@@ -204,6 +212,7 @@ public class WpfBlockPopupService : IBlockPopupService
     {
         StopGrowthTimer();
         _hasPlacementContext = false;
+        _shownOperationId = null;
         _window?.HideWithFade();
     }
 

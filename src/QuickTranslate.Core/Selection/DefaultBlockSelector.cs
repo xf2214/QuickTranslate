@@ -177,30 +177,18 @@ public class DefaultBlockSelector : IBlockSelector
         contained = false;
         // 跨栏比较二维距离，避免远处的同行挡住光标旁稍高或稍低的正文。
         OcrLine best = lines[0];
-        bestDistance = double.MaxValue;
+        double bestDistanceSquared = double.PositiveInfinity;
         foreach (var line in lines)
         {
-            double dist = DistanceToRect(anchor, line.Box);
-            if (dist < bestDistance)
+            double distanceSquared = line.Box.DistanceSquaredTo(anchor);
+            if (distanceSquared < bestDistanceSquared)
             {
-                bestDistance = dist;
+                bestDistanceSquared = distanceSquared;
                 best = line;
             }
         }
+        bestDistance = Math.Sqrt(bestDistanceSquared);
         return best;
-    }
-
-    private static double DistanceToRect(PhysicalPoint p, PhysicalRect box)
-    {
-        int dx = 0;
-        if (p.X < box.Left) dx = box.Left - p.X;
-        else if (p.X >= box.Right) dx = p.X - (box.Right - 1);
-
-        int dy = 0;
-        if (p.Y < box.Top) dy = box.Top - p.Y;
-        else if (p.Y >= box.Bottom) dy = p.Y - (box.Bottom - 1);
-
-        return Math.Sqrt(dx * dx + dy * dy);
     }
 
     private static int ComputeMedianLineHeight(IReadOnlyList<OcrLine> lines, OcrLine anchorLine)

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Frozen;
+using System.Globalization;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using QuickTranslate.Core.Abstractions;
@@ -47,86 +48,53 @@ public class EcdictLiteDictionary : ILocalDictionary
             return false;
         }
 
-        var key = NormalizeKey(word);
-        if (key.Length == 0)
+        if (!TryFindEntry(word, out var key, out var entry))
         {
             return false;
         }
 
-        var snap = _snapshot.Value;
-
-        // 1) 用户自定义 overlay（优先级最高，便于"缺词→补丁"场景）
-        if (snap.Overlay.TryGetValue(key, out var overlayEntry))
-        {
-            result = BuildResult(word, targetLang, overlayEntry.Translation, overlayEntry.Phonetic,
-                fromDictionary: true, fromOverlay: true);
-            return true;
-        }
-
-        // 2) ECDICT-lite 主词典
-        if (snap.Main.TryGetValue(key, out var mainEntry))
-        {
-            result = BuildResult(word, targetLang, mainEntry.Translation, mainEntry.Phonetic,
-                fromDictionary: true, fromOverlay: false);
-            return true;
-        }
-
-        return false;
+        result = BuildResult(word, targetLang, key, entry);
+        return true;
     }
 
-    public bool ContainsWord(string word)
+    public bool ContainsWord(string word) => TryFindEntry(word, out _, out _);
+
+    private bool TryFindEntry(string word, out string key, out Entry entry)
     {
-        var key = NormalizeKey(word);
+        key = NormalizeKey(word);
+        entry = default;
         if (key.Length == 0) return false;
+
         var snapshot = _snapshot.Value;
-        return snapshot.Overlay.ContainsKey(key) || snapshot.Main.ContainsKey(key);
+        if (TryFindExact(snapshot, key, out entry)) return true;
+
+        // Only remove sentence punctuation and wrappers on a miss. Preserve symbols
+        // that are part of identifiers, such as a leading dot or trailing + or #.
+        int start = 0;
+        int end = key.Length;
+        while (start < end && (IsWrapper(key[start]) || char.IsWhiteSpace(key[start]))) start++;
+        while (end > start && (IsWrapper(key[end - 1]) || char.IsWhiteSpace(key[end - 1]) ||
+            key[end - 1] is '.' or ',' or ';' or ':' or '!' or '?' or '…' or '。' or '，' or '；' or '：' or '！' or '？'))
+            end--;
+
+        if (start == end || (start == 0 && end == key.Length)) return false;
+        key = key[start..end];
+        return TryFindExact(snapshot, key, out entry);
     }
 
-    // ============================================================
-    // 内部实现
-    // ============================================================
+    private static bool TryFindExact(DictionarySnapshot snapshot, string key, out Entry entry)
+        => snapshot.Overlay.TryGetValue(key, out entry) || snapshot.Main.TryGetValue(key, out entry);
 
     private static string NormalizeKey(string? word)
     {
         if (string.IsNullOrWhiteSpace(word)) return "";
         var trimmed = word.Trim();
-        int start = 0;
-        while (start < trimmed.Length && IsPeripheralPunctuation(trimmed[start]))
-        {
-            start++;
-        }
-        int end = trimmed.Length - 1;
-        while (end >= start && IsPeripheralPunctuation(trimmed[end]))
-        {
-            end--;
-        }
-        if (start > end) return "";
-
-        string slice = (start == 0 && end == trimmed.Length - 1)
-            ? trimmed
-            : trimmed.Substring(start, end - start + 1);
-
-        bool hasUpper = false;
-        for (int i = 0; i < slice.Length; i++)
-        {
-            if (char.IsUpper(slice[i]))
-            {
-                hasUpper = true;
-                break;
-            }
-        }
-
-        return hasUpper ? slice.ToLowerInvariant() : slice;
+        return trimmed.ToLowerInvariant();
     }
 
-    private static bool IsPeripheralPunctuation(char c)
-    {
-        if (char.IsLetterOrDigit(c)) return false;
-        if (c >= 0x4E00 && c <= 0x9FFF || c >= 0x3400 && c <= 0x4DBF ||
-            c >= 0x3040 && c <= 0x30FF || c >= 0xAC00 && c <= 0xD7AF)
-            return false;
-        return char.IsPunctuation(c) || char.IsSymbol(c) || char.IsWhiteSpace(c);
-    }
+    private static bool IsWrapper(char c) => c is '\'' or '"' ||
+        char.GetUnicodeCategory(c) is UnicodeCategory.OpenPunctuation or UnicodeCategory.ClosePunctuation or
+            UnicodeCategory.InitialQuotePunctuation or UnicodeCategory.FinalQuotePunctuation;
 
     private static bool IsChineseTarget(string? lang)
     {
@@ -136,17 +104,15 @@ public class EcdictLiteDictionary : ILocalDictionary
                l.StartsWith("zh_", StringComparison.Ordinal) || l == "chinese" || l == "cn" || l == "zho";
     }
 
-    private static TranslationResult BuildResult(
-        string srcWord, string targetLang, string translation, string? phonetic,
-        bool fromDictionary, bool fromOverlay)
+    private static TranslationResult BuildResult(string srcWord, string targetLang, string key, Entry entry)
     {
         // 统一格式：如果有音标则放在最前面，用 [音标] 包裹；之后是释义
         // （Popup 只显示 TargetText，不单独展示 Phonetic，避免改 UI；以后 UI 扩展可以把音标拆出来）
-        var display = string.IsNullOrWhiteSpace(phonetic)
-            ? translation
-            : $"[{phonetic}]  {translation}";
+        var display = string.IsNullOrWhiteSpace(entry.Phonetic)
+            ? entry.Translation
+            : $"[{entry.Phonetic}]  {entry.Translation}";
 
-        var normalizedKey = $"{NormalizeKey(srcWord)}||{(targetLang ?? string.Empty).Trim().ToLowerInvariant()}";
+        var normalizedKey = $"{key}||{(targetLang ?? string.Empty).Trim().ToLowerInvariant()}";
 
         return new TranslationResult(
             NormalizedKey: normalizedKey,
@@ -154,7 +120,7 @@ public class EcdictLiteDictionary : ILocalDictionary
             TargetText: display,
             TargetLanguage: targetLang,
             FromCache: false,
-            FromDictionary: fromDictionary,
+            FromDictionary: true,
             NeedsOnline: false);
     }
 

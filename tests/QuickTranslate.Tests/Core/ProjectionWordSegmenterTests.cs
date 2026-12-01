@@ -3,6 +3,7 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using QuickTranslate.Core.Geometry;
 using QuickTranslate.Core.Ocr;
+using QuickTranslate.Core.Selection;
 using Xunit;
 
 namespace QuickTranslate.Tests.Core;
@@ -776,6 +777,123 @@ public class ProjectionWordSegmenterTests : IDisposable
                 $"字框 {i} 与下一框重叠");
         Assert.True(Math.Abs(words[0].Box.Width - words[3].Box.Width) <= 8,
             $"首末字宽差异过大: {words[0].Box.Width} vs {words[3].Box.Width}");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IdentifierSubwordsFollowMeasuredInkAcrossDifferentGlyphWidths(bool veryNarrowFirstPart)
+    {
+        int[] widths = veryNarrowFirstPart ? [1, 1, 1, 1, 22, 2, 15, 16] : [4, 4, 4, 4, 14, 4, 10, 10];
+        var (bitmap, glyphs) = DrawLetterBlocks(
+            widths, new[] { 1, 1, 1, 2, 1, 1, 1 });
+        var frame = new PhysicalRect(-500, 300, 800, 600);
+        var line = new PhysicalRect(40, 80, bitmap.Width, bitmap.Height);
+
+        bool success = ProjectionWordSegmenter.TrySegmentOrConstrained(
+            bitmap, "iiiiWide", line, frame, false, 0, out var words, out _);
+
+        Assert.True(success);
+        var identifier = Assert.Single(words);
+        Assert.Equal("iiiiWide", identifier.Text);
+        Assert.NotNull(identifier.Subwords);
+        int lineX = frame.X + line.X;
+        Assert.Equal(identifier.Subwords[0].Box.Right, identifier.Subwords[1].Box.Left);
+        Assert.Collection(identifier.Subwords,
+            first =>
+            {
+                Assert.Equal((0, 4), (first.Start, first.Length));
+                Assert.Equal(lineX + glyphs[0].Left, first.Box.Left);
+                Assert.InRange(first.Box.Right, lineX + glyphs[3].Right, lineX + glyphs[4].Left);
+            },
+            second =>
+            {
+                Assert.Equal((4, 4), (second.Start, second.Length));
+                Assert.Equal(lineX + glyphs[7].Right, second.Box.Right);
+            });
+    }
+
+    [Fact]
+    public void CompactPathSeparatorDoesNotTakeInkFromAdjacentWord()
+    {
+        var (bitmap, glyphs) = DrawLetterBlocks(
+            new[] { 4, 4, 4, 3, 14, 4, 10, 10 }, new[] { 1, 1, 2, 2, 1, 1, 1 });
+        var region = new PhysicalRect(0, 0, bitmap.Width, bitmap.Height);
+
+        bool success = ProjectionWordSegmenter.TrySegmentOrConstrained(
+            bitmap, "iii/Wide", region, region, false, 0, out var words, out _);
+
+        Assert.True(success);
+        Assert.Collection(words,
+            first =>
+            {
+                Assert.Equal("iii", first.Text);
+                Assert.InRange(first.Box.Right, glyphs[2].Right, glyphs[3].Left);
+            },
+            separator =>
+            {
+                Assert.Equal("/", separator.Text);
+                Assert.InRange(separator.Box.Left, glyphs[2].Right, glyphs[3].Left);
+                Assert.InRange(separator.Box.Right, glyphs[3].Right, glyphs[4].Left);
+            },
+            last =>
+            {
+                Assert.Equal("Wide", last.Text);
+                Assert.InRange(last.Box.Left, glyphs[3].Right, glyphs[4].Left);
+                Assert.Equal(glyphs[7].Right, last.Box.Right);
+            });
+    }
+
+    [Theory]
+    [InlineData("Consolas", "iiiiWWWW", 11, 32, 26, "iiii")]
+    [InlineData("Consolas", "transformationCode", 9, 87, 25, "transformation")]
+    [InlineData("Consolas", "word_length", 9, 46, 25, "length")]
+    [InlineData("Verdana", "iiiiWWWW", 11, 33, 26, "WWWW")]
+    public void Identifier_UsesObservedCharacterSpacingWhenGlyphsTouch(
+        string fontFamily, string token, int fontSize, int x, int y, string expected)
+    {
+        using var bitmap = new Bitmap(500, 110, PixelFormat.Format32bppArgb);
+        using var graphics = Graphics.FromImage(bitmap);
+        using var font = new Font(fontFamily, fontSize, FontStyle.Regular, GraphicsUnit.Pixel);
+        using var format = (StringFormat)StringFormat.GenericTypographic.Clone();
+        graphics.Clear(Color.White);
+        graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        graphics.DrawString(token, font, Brushes.Black, new RectangleF(20, 20, 440, 80), format);
+        var region = new PhysicalRect(0, 0, bitmap.Width, bitmap.Height);
+
+        Assert.True(ProjectionWordSegmenter.TrySegmentOrConstrained(
+            bitmap, token, region, region, false, 0, _ => true, out var words, out _));
+        var word = Assert.Single(words);
+        var layout = new OcrLayoutResult(region, [new OcrLine(word.Box, words, token)],
+            new OcrTimings(default, default, default, default, default), DateTimeOffset.Now);
+
+        var selected = new WordSelector(new DefaultWordBoxResolver()).SelectWord(layout, new PhysicalPoint(x, y));
+
+        Assert.Equal(expected, selected.Text);
+    }
+
+    [Fact]
+    public void CompoundIdentifier_DoesNotConsumeInkFromTheNextWord()
+    {
+        var (bitmap, glyphs) = DrawLetterBlocks([210, 30, 25], [2, 10]);
+        var region = new PhysicalRect(0, 0, bitmap.Width, bitmap.Height);
+
+        bool success = ProjectionWordSegmenter.TrySegmentOrConstrained(
+            bitmap, "SettingsNavigationMap source", region, region, false, 0,
+            word => word == "source", out var words, out _);
+
+        Assert.True(success);
+        Assert.Collection(words,
+            identifier =>
+            {
+                Assert.Equal("SettingsNavigationMap", identifier.Text);
+                Assert.InRange(identifier.Box.Right, glyphs[0].Right, glyphs[1].Left);
+            },
+            source =>
+            {
+                Assert.Equal("source", source.Text);
+                Assert.InRange(source.Box.Left, glyphs[0].Right, glyphs[1].Left);
+            });
     }
 
     [Fact]

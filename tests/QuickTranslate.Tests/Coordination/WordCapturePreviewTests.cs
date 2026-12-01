@@ -44,6 +44,42 @@ public class WordCapturePreviewTests
     }
 
     [Fact]
+    public async Task WordInputReturnsWhileWarmOcrIsExecuting()
+    {
+        var coord = CoordinatorTestHelpers.CreateCoordinator(
+            out _, out var broker, out _, out _, out var capture, out var ocr, out _,
+            out var overlay, out var translator, out _);
+        var region = new PhysicalRect(300, 300, 400, 200);
+        var enteredRecognition = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowRecognition = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        capture.CaptureAroundFunc = (_, _) => FakeScreenCapture.CreateFrame(region, Mid);
+        ocr.BeforeRecognition = () =>
+        {
+            enteredRecognition.TrySetResult();
+            allowRecognition.Task.GetAwaiter().GetResult();
+        };
+
+        var input = Task.Run(() => broker.RaiseHotkeyFired(HotkeyEventType.Word));
+        try
+        {
+            await enteredRecognition.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await input.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(1, overlay.PreviewShowCount);
+            broker.RaiseHotkeyFired(HotkeyEventType.Escape);
+            Assert.True(ocr.LastRecognitionToken.IsCancellationRequested);
+            Assert.Equal(AppState.Idle, coord.State);
+            Assert.Equal(0, translator.TranslateWordCount);
+        }
+        finally
+        {
+            coord.CancelAll(returnIdle: true);
+            allowRecognition.TrySetResult();
+            ocr.RecognizeTcs.TrySetResult(CreateOcrResult(region));
+            await input.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
     public async Task PreviewRangeBox_ShownBeforeOcr_SolidSelectionAfter()
     {
         var coord = CoordinatorTestHelpers.CreateCoordinator(
@@ -150,7 +186,7 @@ public class WordCapturePreviewTests
             // 第一次：词框贴近截图左边缘（被截断风险）→ 触发重抓
             // 第二次：返回居中词框 → 不再重抓
             var box = selectCall == 1
-                ? new PhysicalRect(3, 20, 50, 20)
+                ? new PhysicalRect(43, 20, 50, 20)
                 : new PhysicalRect(100, 100, 50, 20);
             return new SelectionResult(
                 Text: "hello",
@@ -165,8 +201,8 @@ public class WordCapturePreviewTests
         // OCR 结果含光标所在行（行高 30），供重抓尺寸计算。
         // 行框必须在截图区域内（真实 OCR 输出总是如此），且四面距边缘 ≥10px
         // 以免触发“光标附近行触边”的额外重抓信号
-        var frame = new PhysicalRect(0, 0, 186, 80);
-        var ocrResult = CreateOcrResult(frame, MakeLine(20, 40, 150, 30));
+        var frame = new PhysicalRect(40, 0, 186, 80);
+        var ocrResult = CreateOcrResult(frame, MakeLine(60, 40, 150, 30));
 
         broker.RaiseHotkeyFired(HotkeyEventType.Word);
         await Task.Delay(30);
@@ -313,32 +349,154 @@ public class WordCapturePreviewTests
     }
 
     [Fact]
-    public void EmptyRetry_KeepsFirstWordAndClampsToItsCaptureRegion()
+    public async Task EmptyRetry_KeepsFirstWordAndClampsToItsCaptureRegion()
     {
         var coordinator = CoordinatorTestHelpers.CreateCoordinator(
             out _, out var broker, out _, out _,
             out var capture, out var ocr, out var selector,
             out var overlay, out var translator, out var popup);
-        var first = new PhysicalRect(0, 50, 186, 100);
-        var larger = new PhysicalRect(-93, 50, 372, 100);
+        var first = new PhysicalRect(30, 50, 186, 100);
+        var larger = new PhysicalRect(0, 50, 372, 100);
         capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(first, Mid));
         capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(larger, Mid));
         ocr.QueuedResults.Enqueue(CreateOcrResult(first));
         ocr.QueuedResults.Enqueue(CreateOcrResult(larger));
         selector.SelectFunc = (layout, _, _) => layout.CaptureRegion == first
-            ? new SelectionResult("first", "first word", new PhysicalRect(-5, 90, 35, 20),
+            ? new SelectionResult("first", "first word", new PhysicalRect(25, 90, 35, 20),
                 SelectionKind.Word, 0.95f, Guid.NewGuid())
             : new SelectionResult(null, null, default, SelectionKind.Word, null, Guid.NewGuid(), NoTextFound: true);
         translator.TranslateWordTcs.SetResult(FakeTranslationRouter.CreateResult("first", "zh-CN") with { FromCache = true });
 
-        broker.RaiseHotkeyFired(HotkeyEventType.Word);
+        try
+        {
+            broker.RaiseHotkeyFired(HotkeyEventType.Word);
+            await popup.Displayed.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal(2, ocr.RecognizeCount);
-        Assert.Equal(0, popup.ShowErrorCount);
-        var selection = Assert.Single(overlay.ShowCalls.Where(call => !call.Preview));
-        Assert.Equal(new PhysicalRect(0, 90, 30, 20), selection.Box);
-        Assert.Equal("first", Assert.Single(popup.ShowCalls).Sel.Text);
-        coordinator.CancelAll(returnIdle: true);
+            Assert.Equal(2, ocr.RecognizeCount);
+            Assert.Equal(0, popup.ShowErrorCount);
+            var selection = Assert.Single(overlay.ShowCalls.Where(call => !call.Preview));
+            Assert.Equal(new PhysicalRect(30, 90, 30, 20), selection.Box);
+            Assert.Equal("first", Assert.Single(popup.ShowCalls).Sel.Text);
+        }
+        finally
+        {
+            coordinator.CancelAll(returnIdle: true);
+        }
+    }
+
+    [Fact]
+    public async Task WordAtMonitorEdge_DoesNotRetryBeyondTheDisplay()
+    {
+        var coordinator = CoordinatorTestHelpers.CreateCoordinator(
+            out _, out var broker, out var cursor, out _,
+            out var capture, out var ocr, out var selector,
+            out var overlay, out var translator, out var popup);
+        cursor.CursorPos = new PhysicalPoint(8, 100);
+        var region = new PhysicalRect(0, 60, 372, 80);
+        var word = new PhysicalRect(2, 90, 40, 20);
+        capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(region, Mid));
+        ocr.QueuedResults.Enqueue(CreateOcrResult(region));
+        selector.SelectFunc = (_, _, _) =>
+            new SelectionResult("edge", "edge word", word, SelectionKind.Word, 0.95f, Guid.NewGuid());
+        translator.TranslateWordTcs.SetResult(FakeTranslationRouter.CreateResult("edge", "zh-CN") with { FromCache = true });
+
+        try
+        {
+            broker.RaiseHotkeyFired(HotkeyEventType.Word);
+            await popup.Displayed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(1, capture.CaptureAroundCount);
+            Assert.Equal(word, Assert.Single(overlay.ShowCalls.Where(call => !call.Preview)).Box);
+        }
+        finally
+        {
+            coordinator.CancelAll(returnIdle: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(121)] // 完全分离的相邻框
+    [InlineData(117)] // OCR 框重合 1 像素，仍然是相邻词
+    public async Task RetryFindingAnAdjacentWord_KeepsWordUnderCursor(int neighborX)
+    {
+        var coordinator = CoordinatorTestHelpers.CreateCoordinator(
+            out _, out var broker, out _, out _,
+            out var capture, out var ocr, out var selector,
+            out var overlay, out var translator, out var popup);
+        var first = new PhysicalRect(90, 50, 186, 100);
+        var larger = new PhysicalRect(0, 50, 372, 100);
+        var hit = new PhysicalRect(94, 90, 24, 20);
+        var neighbor = new PhysicalRect(neighborX, 90, 27, 20);
+        capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(first, Mid));
+        capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(larger, Mid));
+        ocr.QueuedResults.Enqueue(CreateOcrResult(first));
+        ocr.QueuedResults.Enqueue(CreateOcrResult(larger));
+        selector.SelectFunc = (layout, _, _) => layout.CaptureRegion == first
+            ? new SelectionResult("target", "target neighbor", hit, SelectionKind.Word, 0.95f, Guid.NewGuid())
+            : new SelectionResult("neighbor", "target neighbor", neighbor, SelectionKind.Word, 0.96f, Guid.NewGuid());
+        translator.TranslateWordTcs.SetResult(FakeTranslationRouter.CreateResult("target", "zh-CN") with { FromCache = true });
+
+        try
+        {
+            broker.RaiseHotkeyFired(HotkeyEventType.Word);
+            await popup.Displayed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(2, ocr.RecognizeCount);
+            Assert.Equal(hit, Assert.Single(overlay.ShowCalls.Where(call => !call.Preview)).Box);
+            Assert.Equal("target", Assert.Single(popup.ShowCalls).Sel.Text);
+        }
+        finally
+        {
+            coordinator.CancelAll(returnIdle: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(184, 320, 42, "neighbor", false)] // 首框离光标 2 px，新框离光标 20 px
+    [InlineData(214, 185, 91, "neighboringword", false)] // 新框覆盖首框中心，但丢掉光标命中
+    [InlineData(180, 304, 42, "neighbor", true)] // 两个词框都略偏离光标，新框更近
+    [InlineData(184, 80, 231, "Transcontinentalisation", true)] // 补全左侧截断，且覆盖光标
+    [InlineData(214, 80, 219, "Transcontinentalisation", true)] // 补全左侧截断，词框末端略偏移
+    public async Task EdgeClippedWord_RetryPrefersCloserBoxOrRecoversTheSameWord(
+        int firstWidth, int retryX, int retryWidth, string retryText, bool useRetry)
+    {
+        var coordinator = CoordinatorTestHelpers.CreateCoordinator(
+            out _, out var broker, out var cursor, out _,
+            out var capture, out var ocr, out var selector,
+            out var overlay, out var translator, out var popup);
+        selector.SelectFunc = new WordSelector(new DefaultWordBoxResolver()).SelectWord;
+        cursor.CursorPos = new PhysicalPoint(300, 200);
+
+        const string firstText = "continentalisation";
+        var firstCapture = new PhysicalRect(114, 160, 372, 80);
+        var retryCapture = new PhysicalRect(0, 160, 744, 80);
+        var firstBox = new PhysicalRect(115, 192, firstWidth, 16);
+        var retryBox = new PhysicalRect(retryX, 192, retryWidth, 16);
+        capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(firstCapture, Mid));
+        capture.QueuedFrames.Enqueue(FakeScreenCapture.CreateFrame(retryCapture, Mid));
+        ocr.QueuedResults.Enqueue(CreateOcrResult(firstCapture, new OcrLine(firstBox,
+            [new OcrWord(firstBox, firstText, 0.98f, 0)], firstText)));
+        ocr.QueuedResults.Enqueue(CreateOcrResult(retryCapture, new OcrLine(retryBox,
+            [new OcrWord(retryBox, retryText, 0.98f, 0)], retryText)));
+
+        var expectedText = useRetry ? retryText : firstText;
+        var expectedBox = useRetry ? retryBox : firstBox;
+        translator.TranslateWordTcs.SetResult(
+            FakeTranslationRouter.CreateResult(expectedText, "zh-CN") with { FromCache = true });
+
+        try
+        {
+            broker.RaiseHotkeyFired(HotkeyEventType.Word);
+            await popup.Displayed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Equal(2, ocr.RecognizeCount);
+            Assert.Equal(expectedBox, Assert.Single(overlay.ShowCalls.Where(call => !call.Preview)).Box);
+            Assert.Equal(expectedText, Assert.Single(popup.ShowCalls).Sel.Text);
+        }
+        finally
+        {
+            coordinator.CancelAll(returnIdle: true);
+        }
     }
 
     [Fact]

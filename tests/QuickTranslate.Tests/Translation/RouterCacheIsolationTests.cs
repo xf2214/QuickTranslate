@@ -1,11 +1,18 @@
+using System.Net;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Cache;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Core.Translation;
+using QuickTranslate.Infrastructure;
 using QuickTranslate.Infrastructure.Cache;
+using QuickTranslate.Infrastructure.Translation;
 using Xunit;
 
 namespace QuickTranslate.Tests.Translation;
@@ -44,7 +51,7 @@ public class RouterCacheIsolationTests
         }
     }
 
-    private sealed class DeferredCacheMiss : ITranslationL2Cache
+    private sealed class DeferredCache(TranslationResult? result = null) : ITranslationL2Cache
     {
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Continue { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -53,7 +60,7 @@ public class RouterCacheIsolationTests
         {
             Entered.TrySetResult();
             await Continue.Task.WaitAsync(ct);
-            return null;
+            return result;
         }
 
         public Task AddAsync(string normalizedKey, TranslationResult result, CancellationToken ct = default)
@@ -63,7 +70,7 @@ public class RouterCacheIsolationTests
     }
 
     private static DefaultTranslationRouter Router(
-        Provider provider, AppSettings? settings = null, ITranslationCache? l1 = null, ITranslationL2Cache? l2 = null)
+        ITranslationProvider provider, AppSettings? settings = null, ITranslationCache? l1 = null, ITranslationL2Cache? l2 = null)
         => new(l1 ?? new MemoryLruTranslationCache(100), new Dictionary(), provider,
             Options.Create(settings ?? new AppSettings()), NullLogger<DefaultTranslationRouter>.Instance, l2);
 
@@ -73,7 +80,7 @@ public class RouterCacheIsolationTests
     public async Task SettingsChangedDuringL2Lookup_DoNotCacheNewProviderResultUnderOldIdentity(bool word)
     {
         var settings = new AppSettings { CustomLlmModel = "old-model" };
-        var l2 = new DeferredCacheMiss();
+        var l2 = new DeferredCache();
         var router = Router(new Provider(), settings, l2: l2);
         Task<TranslationResult> Translate() => word
             ? router.TranslateWordAsync("hello", "zh-CN")
@@ -89,6 +96,30 @@ public class RouterCacheIsolationTests
 
         Assert.False(old.FromCache);
         Assert.NotEqual(changed.TargetText, old.TargetText);
+    }
+
+    [Theory]
+    [InlineData(TranslationMode.Word)]
+    [InlineData(TranslationMode.Block)]
+    public async Task SettingsChangedDuringL2Lookup_DoNotReturnResultFromPreviousSettings(TranslationMode mode)
+    {
+        var settings = new AppSettings { CustomLlmModel = "old-model" };
+        var previousKey = TranslationCacheKey.BuildForRequest("hello", "zh-CN", mode, settings, "TestProvider");
+        var l2 = new DeferredCache(new TranslationResult(previousKey, "hello", "旧缓存译文", "zh-CN"));
+        var provider = new Provider();
+        var router = Router(provider, settings, l2: l2);
+        var pending = mode == TranslationMode.Word
+            ? router.TranslateWordAsync("hello", "zh-CN")
+            : router.TranslateBlockAsync("hello", "zh-CN");
+
+        await l2.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        settings.CustomLlmModel = "new-model";
+        l2.Continue.SetResult();
+        var result = await pending;
+
+        Assert.False(result.FromCache);
+        Assert.NotEqual(previousKey, result.NormalizedKey);
+        Assert.Equal(1, provider.Calls);
     }
 
     [Fact]
@@ -254,5 +285,88 @@ public class RouterCacheIsolationTests
         var repeat = await Router(provider, settings, l2: l2).TranslateBlockAsync("hello", "zh-CN");
         Assert.True(repeat.FromCache);
         Assert.Equal(changed.TargetText, repeat.TargetText);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task QwenDeploymentChange_DoesNotReusePersistentResult(bool changeEndpoint, bool word)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"qt-qwen-identity-{Guid.NewGuid():N}.db");
+        try
+        {
+            async Task<(TranslationResult Result, int Calls)> Translate(string endpoint, string model)
+            {
+                var settings = new AppSettings
+                {
+                    TranslationProvider = TranslationProviderKind.QwenMt,
+                    TranslationQuality = TranslationQuality.Balanced
+                };
+                settings.SetResolvedApiKey("test-only-key", TranslationProviderKind.QwenMt,
+                    ChatCompletionsEndpoint.Normalize(endpoint));
+                using var handler = new RecordingQwenHandler();
+                var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Qwen:BaseAddress"] = endpoint,
+                    ["Qwen:ModelMap:Balanced"] = model
+                }).Build();
+                var services = new ServiceCollection();
+                services.AddLogging();
+                services.AddSingleton<IOptions<AppSettings>>(Options.Create(settings));
+                services.AddTranslationProvider(config);
+                services.AddHttpClient<QwenMtTranslationProvider>().ConfigurePrimaryHttpMessageHandler(() => handler);
+                using var provider = services.BuildServiceProvider();
+                using var l2 = new SqliteTranslationCache(path, 100, NullLogger<SqliteTranslationCache>.Instance);
+                var router = Router(provider.GetRequiredService<ITranslationProvider>(), settings, l2: l2);
+                var result = await (word
+                    ? router.TranslateWordAsync("hello", "zh-CN")
+                    : router.TranslateBlockAsync("hello", "zh-CN"));
+                return (result, handler.Calls);
+            }
+
+            var first = await Translate("https://old.example/v1/", "old-model");
+            var equivalent = await Translate("https://old.example/v1/chat/completions", "old-model");
+            var changed = await Translate(changeEndpoint ? "https://new.example/v1" : "https://old.example/v1",
+                changeEndpoint ? "old-model" : "new-model");
+
+            Assert.Equal(1, first.Calls);
+            Assert.True(equivalent.Result.FromCache);
+            Assert.Equal(0, equivalent.Calls);
+            Assert.False(changed.Result.FromCache);
+            Assert.Equal(1, changed.Calls);
+            Assert.Equal(changeEndpoint ? "new.example:old-model" : "old.example:new-model", changed.Result.TargetText);
+            Assert.DoesNotContain("test-only-key", changed.Result.NormalizedKey, StringComparison.Ordinal);
+        }
+        finally
+        {
+            using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = path, Pooling = true, Mode = SqliteOpenMode.ReadWriteCreate,
+                Cache = SqliteCacheMode.Shared
+            }.ToString());
+            SqliteConnection.ClearPool(connection);
+            File.Delete(path);
+        }
+    }
+
+    private sealed class RecordingQwenHandler : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            var text = $"{request.RequestUri!.Host}:{body.RootElement.GetProperty("model").GetString()}";
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new
+                {
+                    choices = new[] { new { message = new { content = text } } }
+                }))
+            };
+        }
     }
 }

@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Cache;
 using QuickTranslate.Infrastructure.AppData;
+using QuickTranslate.Infrastructure.Logging;
 
 namespace QuickTranslate.Infrastructure.Services;
 
@@ -80,7 +81,7 @@ public class CacheCleanupService : ICacheCleanupService
                 }
             }
 
-            var selfLog = Path.Combine(Path.GetTempPath(), "QuickTranslate-serilog-selflog.txt");
+            var selfLog = Path.Combine(logDir, LoggerConfigurator.SelfLogFileName);
             if (File.Exists(selfLog))
             {
                 try
@@ -196,7 +197,7 @@ public class CacheCleanupService : ICacheCleanupService
                 }
             }
 
-            var selfLog = Path.Combine(Path.GetTempPath(), "QuickTranslate-serilog-selflog.txt");
+            var selfLog = Path.Combine(logDir, LoggerConfigurator.SelfLogFileName);
             if (File.Exists(selfLog))
             {
                 try

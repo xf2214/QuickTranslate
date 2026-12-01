@@ -65,8 +65,8 @@ public class BlockInteractionCoordinator : IDisposable
     private BlockSelectionResult? _dragBlock;
     private long _dragOverlayShownAt;
     private readonly object _dragLock = new();
-    private PhysicalRect _dragCaptureRegion;
-    private bool _hasExpandedCapture;
+    private PhysicalRect _lineDragCoverage;
+    private LineDragExpansion _lineDragExpansion;
     private int _lastDragY = int.MinValue;
     private bool _pendingUpdate;
 
@@ -80,6 +80,12 @@ public class BlockInteractionCoordinator : IDisposable
     private const int SelectionHoldMs = 250;
     private const int RectanglePreviewThreshold = 5;
     private const int RectangleMinimumSize = 15;
+    private const int LineDragCaptureWidth = 1200;
+    private const int LineDragInitialCaptureHeight = 720;
+    private const int LineDragInitialBandHalfHeight = 300;
+    private const int LineDragExpandedCaptureHeight = 1200;
+
+    private enum LineDragExpansion { NotStarted, Pending, Finished }
 
     // 区域选定框自动消失时长见 SelectionOptions.SelectionAutoHideMs（与 Word 模式共用，测试可反射调小）。
 
@@ -117,6 +123,7 @@ public class BlockInteractionCoordinator : IDisposable
         _selectedTextProbe = selectedTextProbe;
         _hotkeyBroker = hotkeyBroker;
         _escHook.EscPressed += OnEscPressed;
+        _popupService.Dismissed += OnPopupDismissed;
         if (_hotkeyBroker != null)
         {
             _hotkeyBroker.BlockHoldStateChanged += OnBlockHoldStateChanged;
@@ -127,6 +134,12 @@ public class BlockInteractionCoordinator : IDisposable
     {
         TryCancelAndClear(returnIdle: true);
     }
+
+    private void OnPopupDismissed(object? sender, Guid operationId) => _session.Run(() =>
+    {
+        if (_current?.Id == operationId)
+            _session.Cancel(this, () => ClearBlockOperation(returnIdle: true, hidePopup: false));
+    });
 
     // === Dragging state machine (Task2) ===
 
@@ -413,7 +426,8 @@ public class BlockInteractionCoordinator : IDisposable
         lock (_dragLock)
         {
             _anchorPoint = anchor;
-            _hasExpandedCapture = false;
+            _lineDragCoverage = PhysicalRect.Empty;
+            _lineDragExpansion = LineDragExpansion.NotStarted;
             // 每次重新开始长按拖拽必须重置，绝不复用过往遗留的旧选区和旧OCR，彻底消除“选区在其他地方跳出来”的缺陷！
             _isRectangleDrag = _settings.Value.EnableDragSelection;
             _lastExpandedUnion = _isRectangleDrag
@@ -460,15 +474,16 @@ public class BlockInteractionCoordinator : IDisposable
         if (IsStaleOrCanceled(slot)) return;
         try
         {
-            // 拖拽模式优化：长按拖选只需单轮单帧 OCR 获取行列表，绝不跑多轮重试管线（避免 2~3 秒等待与假死）
-            PhysicalSize size = new(DpiScale.Px(1200, dpiX), DpiScale.Px(720, dpiY));
+            // Use one initial OCR pass. Only extend the capture if the drag
+            // reaches text outside the recognized band.
+            PhysicalSize size = new(DpiScale.Px(LineDragCaptureWidth, dpiX), DpiScale.Px(LineDragInitialCaptureHeight, dpiY));
+            var band = MakeBand(anchor, DpiScale.Px(LineDragInitialBandHalfHeight, dpiY));
             PhysicalRect frameRegion;
             OcrLayoutResult ocr;
             using (var frame = await _retryCoordinator.Capture.CaptureAroundAsync(anchor, size, slot.Token).ConfigureAwait(false))
             {
                 if (IsStaleOrCanceled(slot)) return;
                 frameRegion = frame.Region;
-                var band = MakeBand(anchor, DpiScale.Px(300, dpiY));
                 ocr = await _retryCoordinator.Ocr.RecognizeAsync(frame, band, slot.Token).ConfigureAwait(false);
             }
 
@@ -476,13 +491,13 @@ public class BlockInteractionCoordinator : IDisposable
             {
                 if (!_isDragging && !_pendingLineDragReleaseY.HasValue) return;
                 _dragOcr = ocr;
-                _dragCaptureRegion = ocr.CaptureRegion.IsEmpty ? frameRegion : ocr.CaptureRegion;
-                _hasExpandedCapture = false;
+                int top = Math.Max(frameRegion.Top, band.Top);
+                int bottom = Math.Min(frameRegion.Bottom, band.Bottom);
+                _lineDragCoverage = new PhysicalRect(frameRegion.X, top, frameRegion.Width, Math.Max(0, bottom - top));
 
-                if (_pendingLineDragReleaseY is int releaseY)
+                if (_pendingLineDragReleaseY.HasValue)
                 {
-                    _pendingLineDragReleaseY = null;
-                    CompleteLineDrag(slot, releaseY);
+                    FinishReleasedLineDrag(slot);
                     return;
                 }
 
@@ -567,21 +582,31 @@ public class BlockInteractionCoordinator : IDisposable
 
         if (_isRectangleDrag)
         {
-            HandleDragSelectionEnd(slot);
+            HandleDragSelectionEnd(slot, releasePoint ?? _cursorService.GetPhysicalCursorPos());
             return;
         }
 
-        int releaseY = (releasePoint ?? _cursorService.GetPhysicalCursorPos()).Y;
         lock (_dragLock)
         {
             _isDragging = false;
-            if (_dragOcr == null)
-            {
-                // Keep the same operation alive so that its initial OCR can finish the released selection.
-                _pendingLineDragReleaseY = releaseY;
-                return;
-            }
+            _pendingLineDragReleaseY = (releasePoint ?? _cursorService.GetPhysicalCursorPos()).Y;
         }
+        FinishReleasedLineDrag(slot);
+    }
+
+    private void FinishReleasedLineDrag(OperationSlot slot)
+    {
+        if (_dragOcr is null || _pendingLineDragReleaseY is not int releaseY)
+            return;
+
+        if (_lineDragExpansion != LineDragExpansion.Finished && IsNearLineDragCoverageEdge(releaseY))
+        {
+            if (_lineDragExpansion == LineDragExpansion.NotStarted)
+                _ = ExpandLineDragAsync(slot);
+            return;
+        }
+
+        _pendingLineDragReleaseY = null;
         CompleteLineDrag(slot, releaseY);
     }
 
@@ -630,9 +655,8 @@ public class BlockInteractionCoordinator : IDisposable
         _logger.LogDebug("Block hold ended, final union {Box}, translating", finalUnion);
     }
 
-    private void HandleDragSelectionEnd(OperationSlot currentSlot)
+    private void HandleDragSelectionEnd(OperationSlot currentSlot, PhysicalPoint releasePoint)
     {
-        var releasePoint = _cursorService.GetPhysicalCursorPos();
         var anchorMon = FindRectangleAnchorMonitor();
         if (anchorMon == null)
         {
@@ -929,49 +953,78 @@ public class BlockInteractionCoordinator : IDisposable
             }
         }
 
-        // Task4: capture expansion to 1200x1200 only vertical when drag exceeds initial frame bottom
-        // 96-DPI 基准常量按拖选所在屏 DPI 缩放，高 DPI 屏上逻辑范围与 96-DPI 屏一致
-        if (!_hasExpandedCapture && !_dragCaptureRegion.IsEmpty && cur.Y > _dragCaptureRegion.Bottom - DpiScale.Px(20, _dragDpiY)
-            && _dragCaptureRegion.Height < DpiScale.Px(1200, _dragDpiY))
+        if (_lineDragExpansion == LineDragExpansion.NotStarted && IsNearLineDragCoverageEdge(cur.Y))
+            await ExpandLineDragAsync(slot).ConfigureAwait(false);
+    }
+
+    private bool IsNearLineDragCoverageEdge(int dragY)
+    {
+        if (_lineDragCoverage.IsEmpty) return false;
+        int edgeMargin = DpiScale.Px(SelectionOptions.Default.BlockEdgeRetryThreshold, _dragDpiY);
+        bool above = dragY < _anchorPoint.Y && dragY < _lineDragCoverage.Top + edgeMargin;
+        bool below = dragY > _anchorPoint.Y && dragY >= _lineDragCoverage.Bottom - edgeMargin;
+        if (!above && !below) return false;
+
+        var monitor = _monitorService.TryGetMonitorFromPoint(_anchorPoint);
+        return monitor == null || (above
+            ? _lineDragCoverage.Top > monitor.Bounds.Top
+            : _lineDragCoverage.Bottom < monitor.Bounds.Bottom);
+    }
+
+    private async Task ExpandLineDragAsync(OperationSlot slot)
+    {
+        _lineDragExpansion = LineDragExpansion.Pending;
+        var anchor = _anchorPoint;
+        var monitor = _monitorService.TryGetMonitorFromPoint(anchor);
+        uint dpiX = monitor?.DpiX ?? _dragDpiX;
+        uint dpiY = monitor?.DpiY ?? _dragDpiY;
+        OcrLayoutResult? expandedOcr = null;
+        try
         {
-            _hasExpandedCapture = true;
-            var anchor = _anchorPoint;
-            var midForCapture = _dragMonitorId;
-            var dpiX = _dragDpiX;
-            var dpiY = _dragDpiY;
-            try
-            {
-                var newSize = new PhysicalSize(DpiScale.Px(1200, dpiX), DpiScale.Px(1200, dpiY));
-                using var frame = await _retryCoordinator.Capture.CaptureAroundAsync(anchor, newSize, slot.Token).ConfigureAwait(false);
-                if (IsStaleOrCanceled(slot)) return;
-                var band = MakeBand(anchor, DpiScale.Px(600, dpiY));
-                var newOcr = await _retryCoordinator.Ocr.RecognizeAsync(frame, band, slot.Token).ConfigureAwait(false);
-                Commit(slot, () =>
-                {
-                    if (!_isDragging) return;
-                    _dragOcr = newOcr;
-                    _dragCaptureRegion = newOcr.CaptureRegion.IsEmpty ? frame.Region : newOcr.CaptureRegion;
-                    var cursor = _cursorService.GetPhysicalCursorPos(out _);
-                    var expandedAfter = ExpandSelectedLinesCached(newOcr.Lines, anchor, cursor.Y, newOcr);
-                    if (!expandedAfter.IsEmpty && !expandedAfter.Equals(_lastExpandedUnion))
-                    {
-                        _lastExpandedUnion = expandedAfter;
-                        _overlayService.Update(expandedAfter, midForCapture, dpiX, dpiY);
-                    }
-                });
-            }
-            catch (OperationCanceledException) when (slot.Token.IsCancellationRequested)
-            {
-            }
-            catch (OcrException ex) when (ex.ErrorCode == OcrErrorCode.Cancelled && slot.Token.IsCancellationRequested)
-            {
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Drag capture expansion failed");
-                Commit(slot, () => { if (_isDragging) _hasExpandedCapture = false; });
-            }
+            var size = new PhysicalSize(DpiScale.Px(LineDragCaptureWidth, dpiX), DpiScale.Px(LineDragExpandedCaptureHeight, dpiY));
+            using var frame = await _retryCoordinator.Capture.CaptureAroundAsync(anchor, size, slot.Token).ConfigureAwait(false);
+            if (IsStaleOrCanceled(slot)) return;
+            var band = MakeBand(anchor, size.Height / 2);
+            expandedOcr = await _retryCoordinator.Ocr.RecognizeAsync(frame, band, slot.Token).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (slot.Token.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (OcrException ex) when (ex.ErrorCode == OcrErrorCode.Cancelled && slot.Token.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Line drag expansion failed [ErrorCode=BLOCK_DRAG_EXPAND_FAILED]");
+        }
+
+        Commit(slot, () =>
+        {
+            _lineDragExpansion = LineDragExpansion.Finished;
+            if (!_isDragging && !_pendingLineDragReleaseY.HasValue) return;
+
+            if (expandedOcr is not null && FindAnchorLine(expandedOcr.Lines, anchor) is not null)
+                _dragOcr = expandedOcr;
+
+            if (_pendingLineDragReleaseY.HasValue)
+            {
+                FinishReleasedLineDrag(slot);
+                return;
+            }
+
+            if (ReferenceEquals(_dragOcr, expandedOcr) && expandedOcr is not null)
+            {
+                int dragY = _cursorService.GetPhysicalCursorPos().Y;
+                var box = ExpandSelectedLinesCached(expandedOcr.Lines, anchor, dragY, expandedOcr);
+                if (!box.IsEmpty && box != _lastExpandedUnion)
+                {
+                    _lastExpandedUnion = box;
+                    _overlayService.Update(box, _dragMonitorId, _dragDpiX, _dragDpiY);
+                }
+            }
+        });
     }
 
     // Test helpers
@@ -987,8 +1040,8 @@ public class BlockInteractionCoordinator : IDisposable
             _dragDpiX = dpiX;
             _dragDpiY = dpiY;
             _isDragging = false;
-            _hasExpandedCapture = false;
-            _dragCaptureRegion = ocr.CaptureRegion;
+            _lineDragExpansion = LineDragExpansion.NotStarted;
+            _lineDragCoverage = ocr.CaptureRegion;
             _dragBlock = new BlockSelectionResult(string.Join("\n", ocr.Lines.Select(l => l.Text)), initialUnion, ocr.Lines, SelectionKind.Block, Guid.NewGuid(), false);
             InvalidateDragSortedCache();
         }
@@ -1007,7 +1060,7 @@ public class BlockInteractionCoordinator : IDisposable
         lock (_dragLock)
         {
             _isDragging = true;
-            _hasExpandedCapture = false;
+            _lineDragExpansion = LineDragExpansion.NotStarted;
             _isRectangleDrag = _settings.Value.EnableDragSelection;
             if (_isRectangleDrag)
             {
@@ -1066,6 +1119,7 @@ public class BlockInteractionCoordinator : IDisposable
         _disposed = true;
 
         _escHook.EscPressed -= OnEscPressed;
+        _popupService.Dismissed -= OnPopupDismissed;
         if (_hotkeyBroker != null)
         {
             _hotkeyBroker.BlockHoldStateChanged -= OnBlockHoldStateChanged;
@@ -1113,6 +1167,9 @@ public class BlockInteractionCoordinator : IDisposable
                 Commit(slot, () => TryCancelAndClear(returnIdle: true));
                 return;
             }
+            if (block.OperationId != slot.Id)
+                block = block with { OperationId = slot.Id };
+
             Commit(slot, () =>
             {
                 SetState(slot, AppState.Translating);
@@ -1174,7 +1231,8 @@ public class BlockInteractionCoordinator : IDisposable
         }
         catch (TranslationException te)
         {
-            _logger.LogWarning("Block translation error: Code={Code}, Message={Message}", te.ErrorCode, te.Message);
+            if (IsStaleOrCanceled(slot)) return;
+            _logger.LogWarning("Block translation error: Code={Code}", te.ErrorCode);
             ShowFailure(slot, mid, block.UnionBox, dpiX, dpiY, TranslationErrorMessage.ForCode(te.ErrorCode));
         }
         catch (OperationCanceledException)
@@ -1241,7 +1299,7 @@ public class BlockInteractionCoordinator : IDisposable
 
     public void TryCancelAndClear(bool returnIdle) => _session.Cancel(this, () => ClearBlockOperation(returnIdle));
 
-    private void ClearBlockOperation(bool returnIdle)
+    private void ClearBlockOperation(bool returnIdle, bool hidePopup = true)
     {
         StopDragging();
         var old = _current;
@@ -1253,7 +1311,7 @@ public class BlockInteractionCoordinator : IDisposable
         }
         _overlayService.HideAll();
         _statusIndicator?.Hide();
-        _popupService.HideAll();
+        if (hidePopup) _popupService.HideAll();
         if (returnIdle)
         {
             SetState(null, AppState.Idle);
@@ -1273,14 +1331,7 @@ public class BlockInteractionCoordinator : IDisposable
         _ = RunBlockPipelineAsync();
     }
 
-    private static string TruncateForLog(string? text, int maxLen)
-    {
-        if (string.IsNullOrEmpty(text)) return "\"\"";
-        var oneLine = text.Replace('\n', '⏎');
-        return oneLine.Length <= maxLen ? $"'{oneLine}'" : $"'{oneLine[..maxLen]}…'";
-    }
-
-    private async Task RunBlockPipelineAsync()
+    internal async Task RunBlockPipelineAsync()
     {
         if (_disposed || _settings.Value.EnableDragSelection) return;
 
@@ -1340,15 +1391,14 @@ public class BlockInteractionCoordinator : IDisposable
             if (_logger.IsEnabled(LogLevel.Debug))
             {
                 _logger.LogDebug(
-                    "BlockSelect: Lines={Lines} Box=({X},{Y},{W}x{H}) TextLen={Len} Captures={Captures} Preview={Preview}",
+                    "BlockSelect: Lines={Lines} Box=({X},{Y},{W}x{H}) TextLen={Len} Captures={Captures}",
                     block.SelectedLines.Count, unionBox.Value.X, unionBox.Value.Y,
                     unionBox.Value.Width, unionBox.Value.Height,
-                    block.BlockText?.Length ?? 0, captures,
-                    TruncateForLog(block.BlockText, 80));
+                    block.BlockText?.Length ?? 0, captures);
                 foreach (var line in block.SelectedLines)
                 {
-                    _logger.LogDebug("  BlockLine: ({X},{Y},{W}x{H}) Text={Text}",
-                        line.Box.X, line.Box.Y, line.Box.Width, line.Box.Height, TruncateForLog(line.Text, 40));
+                    _logger.LogDebug("  BlockLine: ({X},{Y},{W}x{H}) TextLen={Length}",
+                        line.Box.X, line.Box.Y, line.Box.Width, line.Box.Height, line.Text.Length);
                 }
             }
             Commit(newSlot, () =>
@@ -1365,7 +1415,7 @@ public class BlockInteractionCoordinator : IDisposable
         }
         catch (TranslationException te)
         {
-            _logger.LogWarning("Block pipeline translation error: Code={Code}, Message={Message}", te.ErrorCode, te.Message);
+            _logger.LogWarning("Block pipeline translation error: Code={Code}", te.ErrorCode);
             ShowFailure(newSlot, mid, unionBox ?? fallbackBox, dpiX, dpiY, TranslationErrorMessage.ForCode(te.ErrorCode));
         }
         catch (OcrException oex) when (oex.ErrorCode == OcrErrorCode.Cancelled)

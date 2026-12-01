@@ -47,38 +47,36 @@ public class WordInteractionForceCpuTests
     }
 
     [Fact]
-    public async Task WordCoordinator_RetryRecognize_AlsoForceCpu()
+    public void WordCoordinator_RetryRecognize_AlsoForceCpu()
     {
         var coord = CoordinatorTestHelpers.CreateCoordinator(
-            out var appLifecycle, out var broker, out var cursor, out var monitors,
-            out var capture, out var ocr, out var selector, out var overlay, out var translator, out var popup);
+            out _, out var broker, out var cursor, out var monitors,
+            out var capture, out var ocr, out var selector, out _, out var translator, out _);
         monitors.Primary = monitors.Primary with { DpiX = 192, DpiY = 192 };
-        cursor.CursorPos = new PhysicalPoint(50, 50);
-        capture.QueuedFrames.Enqueue(CreateLargeFrame(800, 600, 0, 0));
-        capture.QueuedFrames.Enqueue(CreateLargeFrame(1600, 1200, -400, -300));
-        int selCalls = 0;
-        selector.SelectFunc = (ocrRes, anchor, opts) =>
+        cursor.CursorPos = new PhysicalPoint(450, 350);
+        // The first word touches a screenshot edge with more pixels available on the monitor.
+        var first = CreateLargeFrame(800, 600, 50, 50);
+        var retry = CreateLargeFrame(1600, 600, 0, 50);
+        capture.QueuedFrames.Enqueue(first);
+        capture.QueuedFrames.Enqueue(retry);
+        ocr.QueuedResults.Enqueue(FakeOcrEngine.CreateResult(first.Region));
+        ocr.QueuedResults.Enqueue(FakeOcrEngine.CreateResult(retry.Region));
+        selector.SelectFunc = (result, _, _) => result.CaptureRegion == first.Region
+            ? new SelectionResult("clip", "clip", new PhysicalRect(50, 340, 420, 20), SelectionKind.Word, 0.9f, Guid.NewGuid())
+            : new SelectionResult("hello", "hello", new PhysicalRect(40, 340, 440, 20), SelectionKind.Word, 0.95f, Guid.NewGuid());
+        translator.TranslateWordTcs.SetResult(FakeTranslationRouter.CreateResult("hello", "zh-CN") with { FromCache = true });
+
+        try
         {
-            selCalls++;
-            if (selCalls == 1)
-                return new SelectionResult("clip", "clip", new PhysicalRect(0, 0, 10, 20), SelectionKind.Word, 0.9f, Guid.NewGuid());
-            return new SelectionResult("hello", "hello", new PhysicalRect(10, 10, 40, 20), SelectionKind.Word, 0.95f, Guid.NewGuid());
-        };
-        broker.RaiseHotkeyFired(HotkeyEventType.Word);
-        await Task.Delay(200);
-        if (ocr.RecognizeCount < 2)
-        {
-            if (!ocr.RecognizeTcs.Task.IsCompleted)
-                ocr.RecognizeTcs.TrySetResult(FakeOcrEngine.CreateResult(new PhysicalRect(0, 0, 1600, 1200)));
-            await Task.Delay(80);
+            broker.RaiseHotkeyFired(HotkeyEventType.Word);
+
+            Assert.Equal(new[] { true, true }, ocr.ForceCpuCalls);
+            Assert.All(ocr.RecognizeHolderChoices, ep => Assert.Equal("CPU", ep));
         }
-        if (!translator.TranslateWordTcs.Task.IsCompleted)
-            translator.TranslateWordTcs.TrySetResult(FakeTranslationRouter.CreateResult("hello", "zh-CN"));
-        await Task.Delay(80);
-        Assert.True(ocr.ForceCpuCalls.Count >= 2, $"expected >=2 forceCpu tracked calls, got {ocr.ForceCpuCalls.Count}");
-        Assert.All(ocr.ForceCpuCalls, v => Assert.True(v, "retry Recognize must also be forceCpu:true"));
-        Assert.All(ocr.RecognizeHolderChoices, ep => Assert.Equal("CPU", ep));
-        coord.CancelAll(returnIdle: true);
+        finally
+        {
+            coord.CancelAll(returnIdle: true);
+        }
     }
 
     [Fact]

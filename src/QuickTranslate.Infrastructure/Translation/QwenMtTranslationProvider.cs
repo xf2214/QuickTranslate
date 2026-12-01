@@ -76,6 +76,33 @@ public class QwenMtTranslationProvider : ITranslationProvider, IDisposable
     internal const string ProviderName = "Qwen-MT";
     public string Name => ProviderName;
 
+    internal (string Provider, AppSettings.TranslationSettingsSnapshot Settings) CaptureCacheIdentity(
+        AppSettings.TranslationSettingsSnapshot settings)
+    {
+        var options = _opts.Value;
+        return CaptureCacheIdentity(options, settings, mockMode: _appSettings is null && options.MockMode);
+    }
+
+    internal static (string Provider, AppSettings.TranslationSettingsSnapshot Settings) CaptureCacheIdentity(
+        QwenMtOptions options, AppSettings.TranslationSettingsSnapshot settings, bool mockMode = false)
+    {
+        string endpoint = "";
+        if (!mockMode)
+        {
+            try { endpoint = ChatCompletionsEndpoint.ForRequest(options.BaseAddress, authenticated: true).AbsoluteUri; }
+            catch (TranslationException) { /* Invalid online configuration must not block dictionary hits. */ }
+        }
+
+        return (mockMode ? ProviderName + "/mock" : ProviderName + "/deployment-v1", settings with
+        {
+            BaseUrl = endpoint,
+            Model = mockMode ? "" : SelectModel(options, settings.Quality),
+            RequireApiKey = true,
+            UseStreaming = false,
+            SendTemperature = false
+        });
+    }
+
     public void Dispose() => _httpClient.Dispose();
 
     public QwenMtTranslationProvider(
@@ -200,7 +227,9 @@ public class QwenMtTranslationProvider : ITranslationProvider, IDisposable
     private async IAsyncEnumerable<TranslationChunk> RealHttpTranslateAsync(
         TranslationRequest req, QwenMtOptions opts, Uri endpoint, string apiKey, [EnumeratorCancellation] CancellationToken ct)
     {
-        var model = opts.ModelMap.TryGetValue(req.Quality, out var selected) ? selected : opts.ModelMap[TranslationQuality.Fast];
+        var model = SelectModel(opts, req.Quality);
+        if (model.Length == 0)
+            throw TranslationException.ConfigurationRequired("缺少 Qwen-MT 模型配置");
         var sourceLang = MapToApiLanguage(req.SourceLanguage);
         var targetLang = MapToApiLanguage(req.TargetLanguage);
         var isWord = req.Mode == TranslationMode.Word;
@@ -226,6 +255,9 @@ public class QwenMtTranslationProvider : ITranslationProvider, IDisposable
         await foreach (var chunk in TranslationHttp.SendAsync(_httpClient, request, opts.Timeout, ct).ConfigureAwait(false))
             yield return chunk;
     }
+
+    private static string SelectModel(QwenMtOptions options, TranslationQuality quality)
+        => (options.ModelMap.GetValueOrDefault(quality) ?? options.ModelMap.GetValueOrDefault(TranslationQuality.Fast) ?? "").Trim();
 
     /// <summary>
     /// 把 BCP-47 语种代码映射为 Qwen-MT translation_options 要求的英文全称

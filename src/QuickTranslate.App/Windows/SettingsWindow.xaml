@@ -1209,6 +1209,7 @@
                                                   Style="{StaticResource CompactCheckBox}"/>
                                         <CheckBox x:Name="DebugLoggingBox"
                                                   Content="Debug 日志"
+                                                  ToolTip="保存后记录更多本地诊断信息，例如识别耗时和选区坐标。"
                                                   Style="{StaticResource CompactCheckBox}"/>
                                     </StackPanel>
                                 </Grid>

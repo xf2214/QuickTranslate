@@ -4,6 +4,7 @@ using System.Windows.Forms;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using QuickTranslate.App.Coordination;
 using QuickTranslate.App.Windows;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Options;
@@ -88,7 +89,6 @@ public class WinFormsTrayIconService : ITrayIconService, IDisposable
         _contextMenu.Items.Add(_pauseMenuItem);
 
         _debugModeMenuItem = new ToolStripMenuItem("调试模式");
-        _debugModeMenuItem.CheckOnClick = true;
         _debugModeMenuItem.Checked = _serviceProvider.GetService<IOptions<AppSettings>>()?.Value.DebugOverlayMode == true;
         _debugModeMenuItem.ToolTipText = "开启后选中区域显示为实线框，便于排查选词定位；关闭时显示扫描动画";
         _debugModeMenuItem.Click += OnDebugModeClick;
@@ -191,32 +191,33 @@ public class WinFormsTrayIconService : ITrayIconService, IDisposable
         UpdatePauseMenuItemText();
     }
 
-    private void OnDebugModeClick(object? sender, EventArgs e)
+    private async void OnDebugModeClick(object? sender, EventArgs e)
     {
-        if (_debugModeMenuItem == null) return;
+        if (_debugModeMenuItem is not { Enabled: true } menuItem) return;
 
+        menuItem.Enabled = false;
+        AppSettings? appSettings = null;
         try
         {
-            var appSettings = _serviceProvider.GetRequiredService<IOptions<AppSettings>>().Value;
-            bool enabled = _debugModeMenuItem.Checked;
-            appSettings.DebugOverlayMode = enabled;
-
-            // 持久化到 settings.json（同一实例就地更新，无需重启即生效）
-            var settingsManager = _serviceProvider.GetService<ISettingsManager>();
-            if (settingsManager != null)
-            {
-                // 不等待落盘（菜单点击需即时返回），但必须观察异常：否则保存失败静默且 UnobservedTaskException 进进程级处理器
-                _ = settingsManager.SaveAsync(appSettings).ContinueWith(t =>
-                {
-                    try { _logger.LogWarning(t.Exception, "[WinFormsTrayIconService] Debug overlay setting persist failed"); } catch { }
-                }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
-            }
-
+            appSettings = _serviceProvider.GetRequiredService<IOptions<AppSettings>>().Value;
+            var settingsManager = _serviceProvider.GetRequiredService<ISettingsManager>();
+            bool enabled = !appSettings.DebugOverlayMode;
+            await SettingsSaveCoordinator.SaveDebugOverlayAsync(settingsManager, appSettings, enabled);
             _logger.LogInformation("Debug overlay mode {State} via tray menu", enabled ? "enabled" : "disabled");
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to toggle debug overlay mode");
+            if (_notifyIcon != null)
+                ShowNotification("保存失败", "调试模式设置未能保存，请重试。", CoreToolTipIcon.Error);
+        }
+        finally
+        {
+            if (!_disposed)
+            {
+                menuItem.Checked = appSettings?.DebugOverlayMode ?? menuItem.Checked;
+                menuItem.Enabled = true;
+            }
         }
     }
 

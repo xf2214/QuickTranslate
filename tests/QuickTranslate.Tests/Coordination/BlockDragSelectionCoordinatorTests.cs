@@ -188,12 +188,14 @@ public class BlockDragSelectionCoordinatorTests
         Assert.Equal(0, ocr.RecognizeCount);
     }
 
-    [Fact]
-    public async Task RectangleRelease_UsesLatestCursorAndDisposesScreenshotBeforeTranslation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RectangleRelease_UsesKeyUpSnapshotWhenAvailableAndDisposesFrameBeforeTranslation(bool snapshot)
     {
         using var coord = CreateCoordinator(out var cursor, out _, out var capture, out var ocr,
             out _, out _, out _, out var translator, out _, out var broker);
-        var finalRect = new PhysicalRect(100, 100, 280, 160);
+        var finalRect = snapshot ? new PhysicalRect(100, 100, 110, 110) : new PhysicalRect(100, 100, 280, 160);
         var lines = new[] { new OcrLine(new PhysicalRect(110, 110, 160, 24), Array.Empty<OcrWord>(), "Text for translation") };
         var timings = new OcrTimings(TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero);
         ocr.QueuedResults.Enqueue(new OcrLayoutResult(finalRect, lines, timings, DateTimeOffset.Now));
@@ -202,8 +204,9 @@ public class BlockDragSelectionCoordinatorTests
         cursor.CursorPos = new PhysicalPoint(200, 200);
         coord.TriggerDragTickForTest();
 
-        cursor.CursorPos = new PhysicalPoint(380, 260);
-        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.End, releasePoint: new PhysicalPoint(210, 210));
+        cursor.CursorPos = snapshot ? new PhysicalPoint(105, 105) : new PhysicalPoint(380, 260);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.End,
+            releasePoint: snapshot ? new PhysicalPoint(210, 210) : null);
         try
         {
             await translator.BlockTranslationStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));

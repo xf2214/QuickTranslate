@@ -13,7 +13,7 @@ public class DefaultWordBoxResolver : IWordBoxResolver
             for (int i = 0; i < line.Words.Count; i++)
             {
                 var w = line.Words[i];
-                AddCandidatesForWord(result, lineIndex, i, w.Box, w.Text, w.Confidence);
+                AddCandidatesForWord(result, lineIndex, i, w.Box, w.Text, w.Confidence, w.Subwords);
             }
             return result;
         }
@@ -61,7 +61,8 @@ public class DefaultWordBoxResolver : IWordBoxResolver
         int wordIndex,
         PhysicalRect rawBox,
         string rawText,
-        float confidence)
+        float confidence,
+        IReadOnlyList<OcrSubword>? subwords = null)
     {
         if (string.IsNullOrEmpty(rawText)) return;
 
@@ -74,7 +75,14 @@ public class DefaultWordBoxResolver : IWordBoxResolver
             : rawText.Substring(cleanStart, cleanLength);
 
         PhysicalRect cleanBox = ComputeSubBox(rawBox, rawText, cleanStart, cleanLength);
-        dest.Add(new WordCandidate(lineIndex, wordIndex, cleanBox, cleanText, confidence));
+        if (subwords is not null && cleanLength != rawText.Length)
+        {
+            int cleanEnd = cleanStart + cleanLength;
+            subwords = subwords.Where(part => part.Start >= cleanStart && part.Start + part.Length <= cleanEnd)
+                               .Select(part => part with { Start = part.Start - cleanStart })
+                               .ToArray();
+        }
+        dest.Add(new WordCandidate(lineIndex, wordIndex, cleanBox, cleanText, confidence) { Subwords = subwords });
     }
 
     public static PhysicalRect ComputeSubBox(PhysicalRect parentBox, string fullText, int subStart, int subLength)

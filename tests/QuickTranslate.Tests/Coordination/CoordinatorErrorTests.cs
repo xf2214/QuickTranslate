@@ -16,7 +16,7 @@ namespace QuickTranslate.Tests.Coordination;
 public class CoordinatorErrorTests
 {
     [Fact]
-    public void WordModelUnavailable_ShowsRecoveryInstructions()
+    public async Task WordModelUnavailable_ShowsRecoveryInstructions()
     {
         var coord = CoordinatorTestHelpers.CreateCoordinator(
             out _, out var broker, out _, out var monitors, out var capture, out var ocr, out _,
@@ -25,6 +25,7 @@ public class CoordinatorErrorTests
         ocr.RecognizeTcs.SetException(OcrException.ModelLoadFailed());
 
         broker.RaiseHotkeyFired(HotkeyEventType.Word);
+        await popup.Displayed.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         var error = Assert.Single(popup.ShowErrorCalls);
         Assert.Contains("检查模型文件", error.Msg);

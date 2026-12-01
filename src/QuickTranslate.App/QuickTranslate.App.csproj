@@ -6,6 +6,9 @@
     <RootNamespace>QuickTranslate.App</RootNamespace>
     <AssemblyName>QuickTranslate.App</AssemblyName>
     <ApplicationIcon>..\..\assets\icons\QuickTranslate.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- WPF owns startup. Declare process DPI in the manifest before either WPF or the WinForms tray creates a window. -->
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="QuickTranslate.Tests" />

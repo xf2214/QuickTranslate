@@ -1,7 +1,9 @@
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using QuickTranslate.Core.Abstractions;
+using QuickTranslate.Core.Options;
 using QuickTranslate.Infrastructure.AppData;
 using QuickTranslate.Infrastructure.Cache;
 using QuickTranslate.Tests.Infrastructure;
@@ -316,6 +318,47 @@ public class EcdictLiteDictionaryTests : IDisposable
 
         Assert.True(dict.TryLookup("“hello”", "zh-CN", out _));
         Assert.True(dict.TryLookup("[apple]!", "zh-CN", out _));
+    }
+
+    [Fact]
+    public void CodeTokens_KeepExactPunctuationAndLookUpDecoratedEntries()
+    {
+        var appData = MakeAppData(out _);
+        WriteMiniPacked(Path.Combine(appData.GetAppDataDirectory(), "ecdict-lite.packed"),
+        [
+            (".NET", null, ".NET 平台"),
+            ("net", null, "网"),
+        ]);
+        File.WriteAllText(Path.Combine(appData.GetAppDataDirectory(), "custom-dictionary.txt"),
+            "net,渔网\n");
+        var dictionary = new EcdictLiteDictionary(appData, NullLogger<EcdictLiteDictionary>.Instance);
+
+        Assert.True(dictionary.TryLookup("‘.NET’", "zh-CN", out var exact));
+        Assert.Equal(".NET 平台", exact.TargetText);
+        Assert.True(dictionary.TryLookup("(net).", "zh-CN", out var decorated));
+        Assert.Equal("渔网", decorated.TargetText);
+    }
+
+    [Theory]
+    [InlineData(".NET", "net")]
+    [InlineData("C++", "c")]
+    [InlineData("C#", "c")]
+    [InlineData("@path", "path")]
+    public async Task UnknownCodeTokens_DoNotUseAnUnrelatedOfflineEntry(string identifier, string plainWord)
+    {
+        var appData = MakeAppData(out _);
+        WriteMiniPacked(Path.Combine(appData.GetAppDataDirectory(), "ecdict-lite.packed"),
+            [(plainWord, null, "普通词释义")]);
+        var dictionary = new EcdictLiteDictionary(appData, NullLogger<EcdictLiteDictionary>.Instance);
+        var provider = new CountingProvider();
+        var router = new DefaultTranslationRouter(new MemoryLruTranslationCache(10), dictionary, provider,
+            Options.Create(new AppSettings()), NullLogger<DefaultTranslationRouter>.Instance);
+
+        Assert.False(dictionary.ContainsWord(identifier));
+        var translated = await router.TranslateWordAsync(identifier, "zh-CN");
+        Assert.False(translated.FromDictionary);
+        Assert.Equal($"translated-{identifier}", translated.TargetText);
+        Assert.Equal(1, provider.CallCount);
     }
 
     private static string? TryFindRepoRoot()

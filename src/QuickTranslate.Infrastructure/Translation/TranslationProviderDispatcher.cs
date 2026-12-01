@@ -18,6 +18,7 @@ public class TranslationProviderDispatcher : ITranslationProvider
     private readonly IServiceScopeFactory? _scopeFactory;
     private readonly CustomOpenAiTranslationProvider? _custom;
     private readonly QwenMtTranslationProvider? _qwenMt;
+    private readonly IOptions<QwenMtOptions>? _qwenOptions;
     private readonly IOptions<AppSettings> _settings;
     private readonly ILogger<TranslationProviderDispatcher> _logger;
 
@@ -36,15 +37,27 @@ public class TranslationProviderDispatcher : ITranslationProvider
     internal TranslationProviderDispatcher(
         IServiceScopeFactory scopeFactory,
         IOptions<AppSettings> settings,
+        IOptions<QwenMtOptions> qwenOptions,
         ILogger<TranslationProviderDispatcher> logger)
     {
         _scopeFactory = scopeFactory;
         _settings = settings;
+        _qwenOptions = qwenOptions;
         _logger = logger;
     }
 
     public string Name => _settings.Value.TranslationProvider == TranslationProviderKind.QwenMt
         ? QwenMtTranslationProvider.ProviderName : CustomOpenAiTranslationProvider.ProviderName;
+
+    internal (string Provider, AppSettings.TranslationSettingsSnapshot Settings) CaptureCacheIdentity(
+        AppSettings.TranslationSettingsSnapshot settings)
+    {
+        if (settings.Provider != TranslationProviderKind.QwenMt)
+            return (CustomOpenAiTranslationProvider.ProviderName, settings);
+
+        return _qwenMt?.CaptureCacheIdentity(settings) ??
+            QwenMtTranslationProvider.CaptureCacheIdentity(_qwenOptions!.Value, settings);
+    }
 
     public async IAsyncEnumerable<TranslationChunk> TranslateAsync(
         TranslationRequest request,

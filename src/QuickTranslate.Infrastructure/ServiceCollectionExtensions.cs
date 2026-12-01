@@ -232,6 +232,7 @@ public static class ServiceCollectionExtensions
         // ITranslationProvider = 分发器：按设置在自定义大模型 / Qwen-MT 之间路由
         services.AddSingleton<ITranslationProvider>(sp => new TranslationProviderDispatcher(
             sp.GetRequiredService<IServiceScopeFactory>(), sp.GetRequiredService<IOptions<AppSettings>>(),
+            sp.GetRequiredService<IOptions<QwenMtOptions>>(),
             sp.GetRequiredService<ILogger<TranslationProviderDispatcher>>()));
 
         return services;
@@ -313,7 +314,8 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredService<IAppDataProvider>(),
                 sp.GetRequiredService<ILogger<PaddleOcrV6Engine>>(),
                 isPlausibleWord: dictionary is null ? null : dictionary.ContainsWord,
-                modelVerifier: sp.GetRequiredService<ModelVersionVerifier>());
+                modelVerifier: sp.GetRequiredService<ModelVersionVerifier>(),
+                wordSelector: sp.GetService<IWordSelector>());
         });
         services.AddSingleton<IOcrEngine>(sp => sp.GetRequiredService<PaddleOcrV6Engine>());
 

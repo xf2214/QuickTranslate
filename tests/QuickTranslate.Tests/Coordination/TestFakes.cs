@@ -147,6 +147,7 @@ public class FakeOcrEngine : IOcrEngine
     public bool IgnoreCancellation { get; set; }
     public CancellationToken LastRecognitionToken { get; private set; }
     public Func<Exception>? InferenceFailureFactory { get; set; }
+    public Action? BeforeRecognition { get; set; }
     /// <summary>每次识别调用收到的焦点带（Block 模式：光标 ±120px；Word 模式：光标 ±1.5 行高）。</summary>
     public List<PhysicalRect?> FocusBands { get; } = new();
     /// <summary>同帧多次识别（如触带扩展）时按序返回的预置结果，空则走 RecognizeTcs。</summary>
@@ -188,6 +189,7 @@ public class FakeOcrEngine : IOcrEngine
     {
         RecognizeCount++;
         LastRecognitionToken = ct;
+        BeforeRecognition?.Invoke();
         RecognitionStarted.TrySetResult();
         var tcs = RecognizeTcs;
         var failureFactory = InferenceFailureFactory;
@@ -328,6 +330,7 @@ public class FakeTranslationRouter : ITranslationRouter
 
 public class FakePopupService : IWordPopupService
 {
+    public TaskCompletionSource Displayed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public int ShowCount { get; private set; }
     public int HideCount { get; private set; }
     public int HideAllCount { get; private set; }
@@ -339,12 +342,14 @@ public class FakePopupService : IWordPopupService
     {
         ShowCount++;
         ShowCalls.Add((selection, translation, monitorId, anchorBox));
+        Displayed.TrySetResult();
     }
 
     public void ShowError(MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY, string shortMessage, Guid operationId)
     {
         ShowErrorCount++;
         ShowErrorCalls.Add((monitorId, anchorBox, dpiX, dpiY, shortMessage, operationId));
+        Displayed.TrySetResult();
     }
 
     public void Hide() => HideCount++;
@@ -353,11 +358,13 @@ public class FakePopupService : IWordPopupService
 
 public class FakeBlockPopupService : IBlockPopupService
 {
+    public event EventHandler<Guid>? Dismissed;
     public int ShowCount { get; private set; }
     public int HideAllCount { get; private set; }
     public int ShowErrorCount { get; private set; }
     public int MarkCompletedCount { get; private set; }
     public int StreamingStartCount { get; private set; }
+    public Guid StreamingOperationId { get; private set; }
     public List<string> AppendedChunks { get; } = new();
     public List<(BlockSelectionResult Block, TranslationResult Trans, MonitorId Monitor, PhysicalRect Box, uint DpiX, uint DpiY)> ShowCalls { get; } = new();
     public List<(MonitorId Monitor, PhysicalRect Box, uint DpiX, uint DpiY, string Msg, Guid OpId)> ShowErrorCalls { get; } = new();
@@ -371,6 +378,7 @@ public class FakeBlockPopupService : IBlockPopupService
     public void ShowStreamingStart(BlockSelectionResult blockSelection, MonitorId monitorId, PhysicalRect anchorBox, uint dpiX, uint dpiY)
     {
         StreamingStartCount++;
+        StreamingOperationId = blockSelection.OperationId;
     }
 
     public void AppendChunk(string delta)
@@ -387,6 +395,8 @@ public class FakeBlockPopupService : IBlockPopupService
     public void HideAll() => HideAllCount++;
 
     public void MarkStreamCompleted() => MarkCompletedCount++;
+
+    public void RaiseDismissed(Guid operationId) => Dismissed?.Invoke(this, operationId);
 }
 
 public class FakeEscHook : IEscHook

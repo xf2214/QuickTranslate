@@ -91,7 +91,8 @@ public class WordSelector : IWordSelector
                             if (string.IsNullOrWhiteSpace(subText) || !IsWordLike(subText))
                                 continue;
 
-                            var subBox = DefaultWordBoxResolver.ComputeSubBox(c.Box, c.Text, sStart, sLen);
+                            var subBox = c.FindSubwordBox(sStart, sLen)
+                                ?? DefaultWordBoxResolver.ComputeSubBox(c.Box, c.Text, sStart, sLen);
                             var subCand = new WordCandidate(c.LineIndex, c.WordIndex, subBox, subText, c.Confidence);
                             if (ContainsTolerant(subBox, line.Box, anchor))
                             {
@@ -117,22 +118,7 @@ public class WordSelector : IWordSelector
 
         if (h1.Count > 0)
         {
-            // 排序分两级：
-            // 1) 词框命中优先于仅靠词框容差命中；同级按面积取小，再按中心距离；
-            // 2) 仅靠行容差命中的候选（光标在两行容差重叠区等）不按面积取小。
-            //    那样会选中另一行的小词导致选框偏离鼠标，改按到词框距离取近，
-            //    平局取中心更近者。
-            var insideHits = h1.Where(x => BoxContainsPadded(x.Candidate.Box, anchor, x.LineBox.Height)).ToList();
-            var best = insideHits.Count > 0
-                ? insideHits
-                    .OrderByDescending(x => x.Candidate.Box.Contains(anchor))
-                    .ThenBy(x => x.Candidate.Box.Width * x.Candidate.Box.Height)
-                    .ThenBy(x => ComputeDistanceToCenter(anchor, x.Candidate.Box))
-                    .First()
-                : h1
-                    .OrderBy(x => ComputeDistance(anchor, x.Candidate.Box))
-                    .ThenBy(x => ComputeDistanceToCenter(anchor, x.Candidate.Box))
-                    .First();
+            var best = h1.MinBy(x => RankHit(x.Candidate.Box, x.LineBox, anchor));
 
             return new SelectionResult(
                 Text: best.Candidate.Text,
@@ -176,13 +162,15 @@ public class WordSelector : IWordSelector
             NoTextFound: true);
     }
 
-    /// <summary>使用按行高计算的词框容差，区分贴近词框与仅贴近整行的候选。</summary>
-    private static bool BoxContainsPadded(PhysicalRect box, PhysicalPoint anchor, int lineBoxHeight)
+    private static (double Distance, long Area, double CenterDistance) RankHit(
+        PhysicalRect box, PhysicalRect lineBox, PhysicalPoint anchor)
     {
-        int hPad = Math.Max(3, lineBoxHeight / 8);
-        int vPad = Math.Max(3, lineBoxHeight / 4);
-        return anchor.X >= box.Left - hPad && anchor.X < box.Right + hPad &&
-               anchor.Y >= box.Top - vPad && anchor.Y < box.Bottom + vPad;
+        // 先按到词框的实际距离排序。行内水平对齐的嵌套词框等距时，保留更精确的子词框。
+        double distance = ComputeDistance(anchor, box);
+        bool preferTighterBox = distance == 0 ||
+            (HorizontalGap(anchor, box) == 0 && VerticalGap(anchor, lineBox) == 0);
+        long area = preferTighterBox ? (long)box.Width * box.Height : long.MaxValue;
+        return (distance, area, ComputeDistanceToCenter(anchor, box));
     }
 
     /// <summary>

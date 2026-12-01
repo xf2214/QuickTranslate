@@ -18,6 +18,15 @@ public readonly record struct PhysicalRect(int X, int Y, int Width, int Height)
         point.X >= Left && point.X < Right &&
         point.Y >= Top && point.Y < Bottom;
 
+    public double DistanceSquaredTo(PhysicalPoint point)
+    {
+        double dx = Math.Max(Left - (double)point.X, point.X - ((double)Right - 1));
+        double dy = Math.Max(Top - (double)point.Y, point.Y - ((double)Bottom - 1));
+        dx = Math.Max(0, dx);
+        dy = Math.Max(0, dy);
+        return dx * dx + dy * dy;
+    }
+
     public bool Intersects(PhysicalRect other) =>
         Left < other.Right && Right > other.Left &&
         Top < other.Bottom && Bottom > other.Top;

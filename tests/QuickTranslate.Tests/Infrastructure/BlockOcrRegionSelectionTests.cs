@@ -60,6 +60,35 @@ public class BlockOcrRegionSelectionTests
         Assert.Equal(boxes, kept);
     }
 
+    [Theory]
+    [InlineData(81)]
+    [InlineData(79)]
+    public void BlockFocus_PreservesNearestRowEvenWhenAnotherColumnCrossesCursorX(int anchorX)
+    {
+        var boxes = new List<PhysicalRect>
+        {
+            new(10, 100, 70, 18),
+            new(20, 123, 59, 18),
+            new(80, 128, 130, 18)
+        };
+        var frame = new PhysicalRect(-850, 320, 800, 720);
+        var marker = new PhysicalRect(frame.X + anchorX - 1, frame.Y + 109 - 120, 2, 240);
+
+        var kept = OcrRegionSelector.FilterByFocusBand(boxes, frame, marker);
+
+        Assert.Equal(new[] { boxes[0], boxes[1] }, kept);
+    }
+
+    [Fact]
+    public void BlockFocus_UsesMarkerCenterAtFirstPixelOfDetectedRow()
+    {
+        var boxes = new List<PhysicalRect> { new(10, 125, 70, 18), new(80, 100, 130, 18) };
+        var kept = OcrRegionSelector.FilterByFocusBand(boxes, new PhysicalRect(0, 0, 800, 720),
+            new PhysicalRect(79, -11, 2, 240));
+
+        Assert.Equal(boxes[1], Assert.Single(kept));
+    }
+
     [Fact]
     public void WordFocus_FullWidthDoesNotDiscardParallelText()
     {
@@ -75,5 +104,23 @@ public class BlockOcrRegionSelectionTests
             new PhysicalRect(0, 80, 1200, 60));
 
         Assert.Equal(boxes, kept);
+    }
+
+    [Theory]
+    [InlineData(-550, 520, 0)]
+    [InlineData(-400, 520, -1)]
+    [InlineData(-260, 520, 1)]
+    [InlineData(-550, 530, -1)]
+    public void WordAnchor_OnlyPrioritizesAnUnambiguousContainingLine(int x, int y, int expectedIndex)
+    {
+        PhysicalRect[] boxes =
+        [
+            new(30, 100, 210, 20),
+            new(170, 100, 210, 20),
+        ];
+        var frameRegion = new PhysicalRect(-600, 410, 420, 200);
+
+        Assert.Equal(expectedIndex,
+            OcrRegionSelector.FindUniqueAnchorLine(boxes, frameRegion, new PhysicalPoint(x, y)));
     }
 }

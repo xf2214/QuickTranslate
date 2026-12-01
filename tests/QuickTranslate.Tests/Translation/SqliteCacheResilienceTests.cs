@@ -25,6 +25,35 @@ public sealed class SqliteCacheResilienceTests : IDisposable
         return command.ExecuteScalar();
     }
 
+    [Fact]
+    public async Task ContendedRead_ReturnsControlAndHonorsCancellationWithoutWaitingForTheWriter()
+    {
+        using var cache = Cache();
+        await cache.AddAsync("key", Result("key"));
+        using var otherConnection = new SqliteConnection(
+            new SqliteConnectionStringBuilder { DataSource = PathToDb, Pooling = false }.ToString());
+        otherConnection.Open();
+        using var writeLock = otherConnection.BeginTransaction(deferred: false);
+        using var cancellation = new CancellationTokenSource();
+
+        // Deliberately do not unwrap: the outer task measures when the caller gets control back.
+        var caller = Task.Factory.StartNew(() => cache.TryGetAsync("key", cancellation.Token),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            var lookup = await caller.WaitAsync(TimeSpan.FromMilliseconds(750));
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => lookup.WaitAsync(TimeSpan.FromMilliseconds(750)));
+        }
+        finally
+        {
+            writeLock.Rollback();
+            await caller.Unwrap().ContinueWith(completed => { _ = completed.Exception; }, TaskScheduler.Default);
+        }
+        Assert.NotNull(await cache.TryGetAsync("key"));
+    }
+
     [Theory]
     [InlineData("not json")]
     [InlineData("null")]
