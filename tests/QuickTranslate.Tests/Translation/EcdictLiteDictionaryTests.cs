@@ -340,8 +340,52 @@ public class EcdictLiteDictionaryTests : IDisposable
     }
 
     [Theory]
+    [InlineData("“U.S.”", "u.s.", "美国")]
+    [InlineData("U.S.,", "u.s.", "美国")]
+    [InlineData("(“Ph.D.”)！", "ph.d.", "哲学博士")]
+    [InlineData("“No.”", "no.", "编号")]
+    [InlineData("—hello", "hello", "你好")]
+    public void DecoratedAbbreviations_PreferTheExactEntryAfterEachRemoval(
+        string selectedText, string expectedKey, string expectedTranslation)
+    {
+        var appData = MakeAppData(out _);
+        WriteMiniPacked(Path.Combine(appData.GetAppDataDirectory(), "ecdict-lite.packed"),
+        [
+            ("U.S.", null, "美国"),
+            ("Ph.D.", null, "哲学博士"),
+            ("No.", null, "编号"),
+            ("no", null, "不"),
+            ("hello", null, "你好"),
+        ]);
+        var dictionary = new EcdictLiteDictionary(appData, NullLogger<EcdictLiteDictionary>.Instance);
+
+        Assert.True(dictionary.TryLookup(selectedText, "zh-CN", out var result));
+        Assert.True(dictionary.ContainsWord(selectedText));
+        Assert.Equal(expectedTranslation, result.TargetText);
+        Assert.Equal($"{expectedKey}||zh-cn", result.NormalizedKey);
+    }
+
+    [Theory]
+    [InlineData("(—hello)", "—hello")]
+    [InlineData("“–hello”,", "–hello")]
+    public void Lookup_PreservesAnExactWrappedDashEntry(string selectedText, string expectedKey)
+    {
+        var appData = MakeAppData(out var appDataDir);
+        WriteMiniPacked(Path.Combine(appDataDir, "ecdict-lite.packed"), [("hello", null, "你好")]);
+        File.WriteAllText(Path.Combine(appDataDir, "custom-dictionary.txt"),
+            "—hello,自定义释义\n–hello,自定义释义\n");
+        var dictionary = new EcdictLiteDictionary(appData, NullLogger<EcdictLiteDictionary>.Instance);
+
+        Assert.True(dictionary.TryLookup(selectedText, "zh-CN", out var result));
+        Assert.Equal($"{expectedKey}||zh-cn", result.NormalizedKey);
+        Assert.Equal("自定义释义", result.TargetText);
+    }
+
+    [Theory]
     [InlineData(".NET", "net")]
+    [InlineData("—‘.NET’", "net")]
     [InlineData("C++", "c")]
+    [InlineData("C++!", "c")]
     [InlineData("C#", "c")]
     [InlineData("@path", "path")]
     public async Task UnknownCodeTokens_DoNotUseAnUnrelatedOfflineEntry(string identifier, string plainWord)

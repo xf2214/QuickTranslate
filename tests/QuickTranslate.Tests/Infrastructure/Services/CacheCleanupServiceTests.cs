@@ -1,3 +1,4 @@
+using System.Text;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -166,6 +167,87 @@ public class CacheCleanupServiceTests : IDisposable
 
         Assert.False(result.L2Cleared);
         Assert.Equal(1, await cache.GetCountAsync());
+    }
+
+    [Fact]
+    public async Task CleanupAsync_RemovesSyntheticTextFromDatabaseAndWalWhileCacheIsOpen()
+    {
+        const string databaseMarker = "QT_SYNTHETIC_SOURCE_IN_DATABASE";
+        const string walMarker = "QT_SYNTHETIC_SOURCE_IN_WAL";
+        var path = Path.Combine(_appDataDir, "translate_cache_v1.db");
+        using var cache = new SqliteTranslationCache(path, 100, NullLogger<SqliteTranslationCache>.Instance);
+        await cache.AddAsync("database-key", new TranslationResult("database-key", databaseMarker, "target", "zh"));
+        using (var connection = OpenPrivateConnection(path))
+        using (var checkpoint = connection.CreateCommand())
+        {
+            checkpoint.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+            Assert.Equal(0L, checkpoint.ExecuteScalar());
+        }
+        await cache.AddAsync("wal-key", new TranslationResult("wal-key", walMarker, "target", "zh"));
+        Assert.Contains(databaseMarker, ReadCacheFile(path), StringComparison.Ordinal);
+        Assert.Contains(walMarker, ReadCacheFile(path + "-wal"), StringComparison.Ordinal);
+        var service = new CacheCleanupService(_mockProvider, _logger, cache);
+
+        var result = await service.CleanupAsync();
+
+        Assert.True(result.L2Cleared);
+        Assert.Equal(0, await cache.GetCountAsync());
+        Assert.DoesNotContain(databaseMarker, ReadCacheFile(path), StringComparison.Ordinal);
+        Assert.Equal(string.Empty, ReadCacheFile(path + "-wal"));
+    }
+
+    [Fact]
+    public async Task CleanupAsync_WhenWalReaderBlocksTruncation_ReportsFailureAndCanRetryAnEmptyCache()
+    {
+        const string marker = "QT_SYNTHETIC_SOURCE_PINNED_IN_WAL";
+        var path = Path.Combine(_appDataDir, "translate_cache_v1.db");
+        using var cache = new SqliteTranslationCache(path, 100, NullLogger<SqliteTranslationCache>.Instance);
+        await cache.AddAsync("key", new TranslationResult("key", marker, "target", "zh"));
+        var service = new CacheCleanupService(_mockProvider, _logger, cache);
+
+        using (var external = OpenPrivateConnection(path))
+        using (var snapshot = external.BeginTransaction(deferred: true))
+        using (var command = external.CreateCommand())
+        {
+            command.Transaction = snapshot;
+            command.CommandText = "SELECT COUNT(*) FROM translation_cache;";
+            Assert.Equal(1L, command.ExecuteScalar());
+
+            var result = await service.CleanupAsync();
+
+            Assert.False(result.L2Cleared);
+            Assert.Equal(0, await cache.GetCountAsync());
+            Assert.Equal(1L, command.ExecuteScalar());
+            Assert.Contains(marker, ReadCacheFile(path + "-wal"), StringComparison.Ordinal);
+        }
+
+        var retried = await service.CleanupAsync();
+
+        Assert.True(retried.L2Cleared);
+        Assert.Equal(0, await cache.GetCountAsync());
+        Assert.Equal(string.Empty, ReadCacheFile(path + "-wal"));
+        await cache.AddAsync("new-key", new TranslationResult("new-key", "new-text", "target", "zh"));
+        Assert.Equal(1, await cache.GetCountAsync());
+    }
+
+    private static SqliteConnection OpenPrivateConnection(string path)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Pooling = false,
+            Cache = SqliteCacheMode.Private
+        }.ToString());
+        connection.Open();
+        return connection;
+    }
+
+    private static string ReadCacheFile(string path)
+    {
+        if (!File.Exists(path)) return string.Empty;
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream, Encoding.ASCII);
+        return reader.ReadToEnd();
     }
 
     [Fact]

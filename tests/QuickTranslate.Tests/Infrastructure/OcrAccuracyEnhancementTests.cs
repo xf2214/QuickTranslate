@@ -192,6 +192,24 @@ public class OcrAccuracyEnhancementTests
     }
 
     [Fact]
+    public void DbPostprocess_ReadsRowsTopToBottomAndBreaksVerticalTiesLeftToRight()
+    {
+        const int width = 400, height = 120;
+        var map = BuildPredMap(width, height,
+            (180, 20, 55, 12, 0.9f),
+            (320, 20, 55, 12, 0.9f),
+            (100, 62, 55, 12, 0.9f));
+
+        var boxes = PaddleOcrV6Engine.DbPostprocess(map, width, height, width, height, 1, 1, width, height);
+
+        Assert.Equal(3, boxes.Count);
+        Assert.Equal(boxes[0].Top, boxes[1].Top);
+        Assert.True(boxes[0].Left < boxes[1].Left);
+        Assert.True(boxes[1].Top < boxes[2].Top);
+        Assert.True(boxes[2].Left < boxes[0].Left);
+    }
+
+    [Fact]
     public void DbPostprocess_MultipleComponents_StaysWithinThreeMasksOfScratchSpace()
     {
         const int width = 800, height = 480;

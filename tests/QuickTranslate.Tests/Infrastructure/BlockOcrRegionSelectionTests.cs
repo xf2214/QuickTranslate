@@ -44,6 +44,79 @@ public class BlockOcrRegionSelectionTests
         Assert.Equal(new[] { boxes[0], boxes[1], boxes[2] }, kept);
     }
 
+    [Theory]
+    [InlineData(155, 310)]
+    [InlineData(112, 358)]
+    public void BlockFocus_PreservesParagraphWhenItsFirstAndLastLinesDoNotOverlap(int x, int y)
+    {
+        var boxes = new List<PhysicalRect>
+        {
+            new(125, 300, 170, 20), // indented first line
+            new(100, 324, 165, 20), // body spans both ends
+            new(100, 348, 20, 20),  // tail ends before the indent
+            new(700, 300, 180, 20), // other column
+        };
+
+        var kept = OcrRegionSelector.FilterByFocusBand(
+            boxes, new PhysicalRect(0, 0, 1200, 720), new PhysicalRect(x - 1, y - 120, 2, 240));
+
+        Assert.Equal(boxes.Take(3), kept);
+    }
+
+    [Fact]
+    public void BlockFocus_AdjacentRowsDoNotChainBeyondDirectlyOverlappingSupport()
+    {
+        var boxes = new List<PhysicalRect>
+        {
+            new(125, 300, 170, 20), // anchor
+            new(100, 324, 165, 20), // directly overlaps the anchor
+            new(100, 348, 20, 20),  // supported paragraph tail
+            new(96, 372, 19, 20),   // touches only the tail, beyond the body
+            new(97, 324, 20, 20),   // at the same height as the supporting row
+        };
+
+        var kept = OcrRegionSelector.FilterByFocusBand(
+            boxes, new PhysicalRect(0, 0, 1200, 720), new PhysicalRect(154, 190, 2, 240));
+
+        Assert.Equal(boxes.Take(3), kept);
+    }
+
+    [Theory]
+    [InlineData(348)]
+    [InlineData(351)]
+    public void BlockFocus_PrefersDirectAnchorOverlapWhenAParallelRowCouldBeInferred(int bodyRowTop)
+    {
+        var boxes = new List<PhysicalRect>
+        {
+            new(125, 300, 170, 20), // anchor
+            new(100, 324, 165, 20), // preceding body row reaches the sidebar
+            new(100, 348, 20, 20),  // sidebar has no direct anchor overlap
+            new(125, bodyRowTop, 170, 20),
+        };
+
+        var kept = OcrRegionSelector.FilterByFocusBand(
+            boxes, new PhysicalRect(0, 0, 1200, 720), new PhysicalRect(154, 190, 2, 240));
+
+        Assert.Equal(new[] { boxes[0], boxes[1], boxes[3] }, kept);
+    }
+
+    [Fact]
+    public void BlockFocus_DoesNotAdmitSidebarFromBodyBeyondIt()
+    {
+        var boxes = new List<PhysicalRect>
+        {
+            new(125, 300, 170, 20), // anchor
+            new(125, 324, 170, 20), // body before the sidebar does not reach it
+            new(100, 348, 20, 20),
+            new(100, 372, 165, 20), // only the later body row reaches the sidebar
+        };
+
+        var kept = OcrRegionSelector.FilterByFocusBand(
+            boxes, new PhysicalRect(0, 0, 1200, 720), new PhysicalRect(154, 190, 2, 240));
+
+        Assert.Equal(new[] { boxes[0], boxes[1], boxes[3] }, kept);
+    }
+
     [Fact]
     public void BlockFocus_WhenAnchorNotNearDetectedText_PreservesCandidatesForFallback()
     {

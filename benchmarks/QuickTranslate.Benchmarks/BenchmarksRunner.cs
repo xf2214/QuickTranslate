@@ -423,6 +423,7 @@ public class BenchmarksRunner
 
     private class BenchFakeHotkeyBroker : IHotkeyBroker
     {
+        public HotkeyRegistration Registration { get; } = new(null, null);
         public event EventHandler<HotkeyEvent>? HotkeyFired;
         public event EventHandler<HotkeyHoldEventArgs>? BlockHoldStateChanged;
         public void RegisterDefaultsFromSettings(AppSettings settings) { }

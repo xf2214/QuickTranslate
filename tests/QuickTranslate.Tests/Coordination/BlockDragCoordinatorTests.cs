@@ -118,6 +118,114 @@ public class BlockDragCoordinatorTests
         }
     }
 
+    [Fact]
+    public async Task CrossMonitorHoldRelease_UsesSourceMonitorAndFrozenCursorForTranslation()
+    {
+        using var coord = CreateCoordinator(out var cursor, out var monitors, out var capture, out var ocr,
+            out _, out var overlay, out var popup, out var translator, out _, out var broker);
+        var source = monitors.Primary with { DpiX = 120, DpiY = 120 };
+        var otherBounds = new PhysicalRect(1920, 0, 2560, 1440);
+        var other = new MonitorInfo(new MonitorId(new IntPtr(2), "Secondary"), "Secondary",
+            otherBounds, otherBounds, 144, 144, false);
+        monitors.TryGetMonitorFromPointFunc = point => source.Bounds.Contains(point) ? source : other;
+        var region = new PhysicalRect(720, 0, 1200, 720);
+        capture.CaptureAroundFunc = (_, _) => FakeScreenCapture.CreateFrame(region, source.Id);
+        var lines = new[]
+        {
+            MakeLine(1700, 172, 190, 18, "anchor"),
+            MakeLine(1700, 200, 190, 18, "second"),
+            MakeLine(1700, 230, 190, 18, "third")
+        };
+        cursor.CursorPos = new PhysicalPoint(1800, 180);
+        cursor.OutMonitorId = source.Id;
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
+        await ocr.RecognitionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        cursor.CursorPos = new PhysicalPoint(1940, 237);
+        cursor.OutMonitorId = other.Id;
+        await coord.TriggerDragTickAsync();
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.End, releasePoint: new PhysicalPoint(1940, 208));
+        translator.TranslateBlockTcs.SetResult(FakeTranslationRouter.CreateResult("result", "zh-CN") with { FromCache = true });
+        ocr.RecognizeTcs.SetResult(FakeOcrEngine.CreateResult(region) with { Lines = lines });
+
+        await translator.BlockTranslationStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        for (int i = 0; i < 100 && popup.ShowCalls.Count == 0; i++) await Task.Delay(10);
+
+        var request = Assert.Single(popup.ShowCalls);
+        Assert.Equal("anchor\nsecond", request.Block.BlockText);
+        Assert.Equal(new PhysicalRect(1700, 172, 190, 46), request.Box);
+        Assert.Equal((source.Id, 120u, 120u), (request.Monitor, request.DpiX, request.DpiY));
+        var finalOverlay = overlay.ShowCalls.Last();
+        Assert.Equal((request.Box, source.Id, 120u, 120u),
+            (finalOverlay.Box, finalOverlay.Monitor, finalOverlay.DpiX, finalOverlay.DpiY));
+    }
+
+    [Fact]
+    public async Task PendingLineDragPreviewStaysInsideSourceMonitorAtScreenEdge()
+    {
+        using var coord = CreateCoordinator(out var cursor, out var monitors, out var capture, out var ocr,
+            out _, out var overlay, out _, out _, out var esc, out var broker);
+        var source = monitors.Primary;
+        var otherBounds = new PhysicalRect(1920, 0, 2560, 1440);
+        var other = new MonitorInfo(new MonitorId(new IntPtr(2), "Secondary"), "Secondary",
+            otherBounds, otherBounds, 144, 144, false);
+        monitors.TryGetMonitorFromPointFunc = point => source.Bounds.Contains(point) ? source : other;
+        var region = new PhysicalRect(720, 0, 1200, 720);
+        capture.CaptureAroundFunc = (_, _) => FakeScreenCapture.CreateFrame(region, source.Id);
+        cursor.CursorPos = new PhysicalPoint(1915, 100);
+        broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
+        await ocr.RecognitionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        cursor.CursorPos = new PhysicalPoint(1970, 140);
+        cursor.OutMonitorId = other.Id;
+        await coord.TriggerDragTickAsync();
+        esc.RaiseEscPressed();
+
+        Assert.Equal(2, overlay.UpdateCalls.Count);
+        Assert.All(overlay.UpdateCalls, update =>
+        {
+            Assert.Equal((source.Id, 96u, 96u), (update.Monitor, update.DpiX, update.DpiY));
+            Assert.True(update.Box.Right <= source.Bounds.Right);
+            Assert.False(update.Box.IsEmpty);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LineDragDiscardsCaptureFromADifferentMonitor(bool duringExpansion)
+    {
+        using var coord = CreateCoordinator(out var cursor, out var monitors, out var capture, out var ocr,
+            out _, out var overlay, out var popup, out var translator, out _, out var broker);
+        var source = monitors.Primary.Id;
+        var other = new MonitorId(new IntPtr(2), "Replacement");
+        var anchor = new PhysicalPoint(50, 480);
+        var region = new PhysicalRect(0, 120, 1200, 720);
+        capture.CaptureAroundFunc = (_, _) => FakeScreenCapture.CreateFrame(region, other);
+        cursor.CursorPos = anchor;
+
+        if (duringExpansion)
+        {
+            var line = MakeLine(10, 470, 200, 20, "anchor");
+            var layout = FakeOcrEngine.CreateResult(region) with { Lines = [line] };
+            coord.SetDragStateForTest(layout, anchor, line.Box, source, 96, 96);
+            coord.HandleHoldStartForTest(anchor);
+            cursor.CursorPos = new PhysicalPoint(50, 870);
+            await coord.TriggerDragTickAsync();
+        }
+        else
+        {
+            broker.RaiseBlockHoldStateChanged(HotkeyHoldPhase.Start);
+            for (int i = 0; i < 100 && coord.State != AppState.Idle; i++) await Task.Delay(10);
+        }
+
+        Assert.Equal(AppState.Idle, coord.State);
+        Assert.Equal(0, ocr.RecognizeCount);
+        Assert.Equal(0, translator.TranslateBlockCount);
+        Assert.True(overlay.HideAllCount > 0);
+        Assert.Contains("显示区域已变化", Assert.Single(popup.ShowErrorCalls).Msg, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

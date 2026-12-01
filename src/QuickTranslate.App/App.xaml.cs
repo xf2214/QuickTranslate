@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using QuickTranslate.App.Bootstrap;
 using QuickTranslate.App.Coordination;
+using QuickTranslate.App.ViewModels;
 using QuickTranslate.App.Windows;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Options;
@@ -14,6 +15,7 @@ using StartupEventArgs = System.Windows.StartupEventArgs;
 using ExitEventArgs = System.Windows.ExitEventArgs;
 using ShutdownMode = System.Windows.ShutdownMode;
 using WpfApplication = System.Windows.Application;
+using TrayToolTipIcon = QuickTranslate.Core.Abstractions.ToolTipIcon;
 
 namespace QuickTranslate.App;
 
@@ -92,9 +94,20 @@ public partial class App : WpfApplication
             var settings = sp.GetRequiredService<IOptions<AppSettings>>().Value;
             _hotkeyBroker = sp.GetRequiredService<IHotkeyBroker>();
             _hotkeyBroker.RegisterDefaultsFromSettings(settings);
-            _logger.LogInformation("Hotkeys registered: {WordHotkey} (Word), {BlockHotkey} (Block), Esc (Cancel)",
-                $"{settings.WordHotkey.Modifiers}+{settings.WordHotkey.Key}",
-                $"{settings.BlockHotkey.Modifiers}+{settings.BlockHotkey.Key}");
+            var hotkeyCheck = StartupSplashCoordinator.ProbeHotkeys(sp);
+            if (hotkeyCheck.Status == StartupCheckStatus.Success)
+            {
+                _logger.LogInformation("Hotkey registration complete: {Detail}", hotkeyCheck.Detail);
+            }
+            else
+            {
+                _logger.LogWarning("Hotkey registration incomplete: {Detail} [ErrorCode=HOTKEY_REGISTER_INCOMPLETE]", hotkeyCheck.Detail);
+                try { _trayIconService.ShowNotification("快捷键注册失败", hotkeyCheck.Detail, TrayToolTipIcon.Warning); }
+                catch (Exception notifyError)
+                {
+                    _logger.LogWarning(notifyError, "Unable to show hotkey warning [ErrorCode=HOTKEY_NOTIFY_FAIL]");
+                }
+            }
 
             AppHost.WarmUpInBackground(sp);
 

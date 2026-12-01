@@ -57,6 +57,7 @@ public class BlockInteractionCoordinator : IDisposable
     private MonitorId _dragMonitorId;
     private uint _dragDpiX = 96;
     private uint _dragDpiY = 96;
+    private PhysicalRect _lineDragSourceBounds;
     private bool _isDragging;
     private bool _isRectangleDrag;
     private int? _pendingLineDragReleaseY;
@@ -430,9 +431,10 @@ public class BlockInteractionCoordinator : IDisposable
             _lineDragExpansion = LineDragExpansion.NotStarted;
             // 每次重新开始长按拖拽必须重置，绝不复用过往遗留的旧选区和旧OCR，彻底消除“选区在其他地方跳出来”的缺陷！
             _isRectangleDrag = _settings.Value.EnableDragSelection;
+            _lineDragSourceBounds = monitorInfo?.Bounds.Contains(anchor) == true ? monitorInfo.Bounds : PhysicalRect.Empty;
             _lastExpandedUnion = _isRectangleDrag
                 ? new PhysicalRect(anchor.X, anchor.Y, 0, 0)
-                : new PhysicalRect(anchor.X - 20, anchor.Y - 10, 40, 20);
+                : ClipLineDragPreview(new PhysicalRect(anchor.X - 20, anchor.Y - 10, 40, 20));
             _dragOcr = null;
             _dragBlock = null;
             _pendingLineDragReleaseY = null;
@@ -483,6 +485,7 @@ public class BlockInteractionCoordinator : IDisposable
             using (var frame = await _retryCoordinator.Capture.CaptureAroundAsync(anchor, size, slot.Token).ConfigureAwait(false))
             {
                 if (IsStaleOrCanceled(slot)) return;
+                if (!ValidateLineDragMonitor(slot, mid, frame.MonitorId, dpiX, dpiY)) return;
                 frameRegion = frame.Region;
                 ocr = await _retryCoordinator.Ocr.RecognizeAsync(frame, band, slot.Token).ConfigureAwait(false);
             }
@@ -501,7 +504,7 @@ public class BlockInteractionCoordinator : IDisposable
                     return;
                 }
 
-                var curPos = _cursorService.GetPhysicalCursorPos(out _);
+                var curPos = GetLineDragPoint(_cursorService.GetPhysicalCursorPos());
                 var initialDrag = SelectDraggedLines(ocr.Lines, anchor, curPos.Y);
                 if (initialDrag.Count > 0)
                 {
@@ -548,6 +551,20 @@ public class BlockInteractionCoordinator : IDisposable
         });
     }
 
+    private bool ValidateLineDragMonitor(OperationSlot slot, MonitorId source, MonitorId captured, uint dpiX, uint dpiY)
+    {
+        if (captured.IsEmpty || captured == source) return true;
+
+        _logger.LogWarning("Line drag capture monitor changed: Expected={Source}, Captured={Captured} [ErrorCode=BLOCK_DRAG_MONITOR_CHANGED]",
+            source, captured);
+        Commit(slot, () =>
+        {
+            StopDragging();
+            ShowFailure(slot, source, _lastExpandedUnion, dpiX, dpiY, "显示区域已变化，请重新选择");
+        });
+        return false;
+    }
+
     /// <summary>
     /// OCR 就绪后把初框从锚点小预览自动扩展到锚点行整宽（保持虚线预览语义）。
     /// 若用户已拖大选区则不收缩；锚点无命中行则保持不动。
@@ -589,7 +606,7 @@ public class BlockInteractionCoordinator : IDisposable
         lock (_dragLock)
         {
             _isDragging = false;
-            _pendingLineDragReleaseY = (releasePoint ?? _cursorService.GetPhysicalCursorPos()).Y;
+            _pendingLineDragReleaseY = GetLineDragPoint(releasePoint ?? _cursorService.GetPhysicalCursorPos()).Y;
         }
         FinishReleasedLineDrag(slot);
     }
@@ -765,6 +782,22 @@ public class BlockInteractionCoordinator : IDisposable
         => new(Math.Clamp(point.X, bounds.Left, bounds.Right - 1),
                Math.Clamp(point.Y, bounds.Top, bounds.Bottom - 1));
 
+    private PhysicalPoint GetLineDragPoint(PhysicalPoint point) => _lineDragSourceBounds.IsEmpty
+        ? point
+        : ClampToMonitor(point, _lineDragSourceBounds);
+
+    private PhysicalRect ClipLineDragPreview(PhysicalRect preview)
+    {
+        var bounds = _lineDragSourceBounds;
+        if (bounds.IsEmpty) return preview;
+
+        int left = Math.Max(preview.Left, bounds.Left);
+        int top = Math.Max(preview.Top, bounds.Top);
+        int right = Math.Min(preview.Right, bounds.Right);
+        int bottom = Math.Min(preview.Bottom, bounds.Bottom);
+        return new PhysicalRect(left, top, right - left, bottom - top);
+    }
+
     private static PhysicalRect RectangleFromPoints(PhysicalPoint start, PhysicalPoint end)
         => new(Math.Min(start.X, end.X), Math.Min(start.Y, end.Y),
                Math.Abs(start.X - end.X), Math.Abs(start.Y - end.Y));
@@ -878,18 +911,8 @@ public class BlockInteractionCoordinator : IDisposable
             return;
         }
 
-        var cur = _cursorService.GetPhysicalCursorPos(out var mid);
-        var mi = _monitorService.TryGetMonitorFromPoint(cur);
-        if (mi != null)
-        {
-            _dragMonitorId = mi.Id;
-            _dragDpiX = mi.DpiX;
-            _dragDpiY = mi.DpiY;
-        }
-        else
-        {
-            _dragMonitorId = mid;
-        }
+        // OCR lines and their display scale belong to the source captured at hold start.
+        var cur = GetLineDragPoint(_cursorService.GetPhysicalCursorPos());
 
         if (_dragOcr == null)
         {
@@ -898,7 +921,7 @@ public class BlockInteractionCoordinator : IDisposable
             int minY = Math.Min(_anchorPoint.Y, cur.Y);
             int w = Math.Max(40, Math.Abs(cur.X - _anchorPoint.X));
             int h = Math.Max(20, Math.Abs(cur.Y - _anchorPoint.Y));
-            var freeRect = new PhysicalRect(minX, minY, w, h);
+            var freeRect = ClipLineDragPreview(new PhysicalRect(minX, minY, w, h));
             lock (_dragLock) { _lastExpandedUnion = freeRect; }
             if (!_pendingUpdate)
             {
@@ -965,27 +988,27 @@ public class BlockInteractionCoordinator : IDisposable
         bool below = dragY > _anchorPoint.Y && dragY >= _lineDragCoverage.Bottom - edgeMargin;
         if (!above && !below) return false;
 
-        var monitor = _monitorService.TryGetMonitorFromPoint(_anchorPoint);
-        return monitor == null || (above
-            ? _lineDragCoverage.Top > monitor.Bounds.Top
-            : _lineDragCoverage.Bottom < monitor.Bounds.Bottom);
+        var bounds = _lineDragSourceBounds;
+        return bounds.IsEmpty || (above
+            ? _lineDragCoverage.Top > bounds.Top
+            : _lineDragCoverage.Bottom < bounds.Bottom);
     }
 
     private async Task ExpandLineDragAsync(OperationSlot slot)
     {
         _lineDragExpansion = LineDragExpansion.Pending;
         var anchor = _anchorPoint;
-        var monitor = _monitorService.TryGetMonitorFromPoint(anchor);
-        uint dpiX = monitor?.DpiX ?? _dragDpiX;
-        uint dpiY = monitor?.DpiY ?? _dragDpiY;
+        var source = _dragMonitorId;
+        uint dpiX = _dragDpiX;
+        uint dpiY = _dragDpiY;
         OcrLayoutResult? expandedOcr = null;
         try
         {
             var size = new PhysicalSize(DpiScale.Px(LineDragCaptureWidth, dpiX), DpiScale.Px(LineDragExpandedCaptureHeight, dpiY));
             using var frame = await _retryCoordinator.Capture.CaptureAroundAsync(anchor, size, slot.Token).ConfigureAwait(false);
             if (IsStaleOrCanceled(slot)) return;
-            var band = MakeBand(anchor, size.Height / 2);
-            expandedOcr = await _retryCoordinator.Ocr.RecognizeAsync(frame, band, slot.Token).ConfigureAwait(false);
+            if (!ValidateLineDragMonitor(slot, source, frame.MonitorId, dpiX, dpiY)) return;
+            expandedOcr = await _retryCoordinator.Ocr.RecognizeAsync(frame, MakeBand(anchor, size.Height / 2), slot.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (slot.Token.IsCancellationRequested)
         {
@@ -1016,7 +1039,7 @@ public class BlockInteractionCoordinator : IDisposable
 
             if (ReferenceEquals(_dragOcr, expandedOcr) && expandedOcr is not null)
             {
-                int dragY = _cursorService.GetPhysicalCursorPos().Y;
+                int dragY = GetLineDragPoint(_cursorService.GetPhysicalCursorPos()).Y;
                 var box = ExpandSelectedLinesCached(expandedOcr.Lines, anchor, dragY, expandedOcr);
                 if (!box.IsEmpty && box != _lastExpandedUnion)
                 {
@@ -1039,6 +1062,7 @@ public class BlockInteractionCoordinator : IDisposable
             _dragMonitorId = mid;
             _dragDpiX = dpiX;
             _dragDpiY = dpiY;
+            _lineDragSourceBounds = _monitorService.TryGetMonitorFromPoint(anchor)?.Bounds ?? PhysicalRect.Empty;
             _isDragging = false;
             _lineDragExpansion = LineDragExpansion.NotStarted;
             _lineDragCoverage = ocr.CaptureRegion;

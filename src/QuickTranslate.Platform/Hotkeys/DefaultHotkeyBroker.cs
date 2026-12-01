@@ -17,11 +17,10 @@ public class DefaultHotkeyBroker : IHotkeyBroker, IDisposable
     private readonly IEscHook? _escHook;
     private readonly SynchronizationContext? _eventContext;
 
-    private HotkeyCombo? _wordCombo;
-    private HotkeyCombo? _blockCombo;
-    private HotkeyCombo? _escCombo;
+    private volatile HotkeyRegistration _registration = new(null, null);
     private AppSettings? _registeredSettings;
     private bool? _dragSelectionOverride;
+    public HotkeyRegistration Registration => _registration;
     public bool EnableDragSelection
     {
         get => _dragSelectionOverride ?? _registeredSettings?.EnableDragSelection ?? false;
@@ -60,36 +59,28 @@ public class DefaultHotkeyBroker : IHotkeyBroker, IDisposable
         _dragSelectionOverride = null;
         UnregisterAll();
 
-        if (!Register(WordId, settings.WordHotkey))
-        {
-            _logger.LogWarning("Failed to register Word hotkey: {Combo}", settings.WordHotkey);
-        }
-        else
-        {
-            _wordCombo = settings.WordHotkey;
-        }
+        // Escape is handled independently by the keyboard hook.
+        _registration = new(RegisterStartupBinding(WordId, settings.WordHotkey),
+            RegisterStartupBinding(BlockId, settings.BlockHotkey));
+    }
 
-        if (!Register(BlockId, settings.BlockHotkey))
-        {
-            _logger.LogWarning("Failed to register Block hotkey: {Combo}", settings.BlockHotkey);
-        }
-        else
-        {
-            _blockCombo = settings.BlockHotkey;
-        }
-
-        // 注意：Escape 键不能通过 RegisterHotKey 无修饰符注册（Win32 API 系统直接拒绝）。
-        // 取消操作由 IEscHook（低级键盘钩子）独立触发，这里不再尝试注册 Esc 全局热键。
-        _escCombo = null;
+    private HotkeyBinding? RegisterStartupBinding(int id, HotkeyCombo requested)
+    {
+        var binding = new HotkeyBinding(requested.Modifiers, requested.Key);
+        if (Register(id, binding)) return binding;
+        _logger.LogWarning("Failed to register hotkey {Id} {Modifiers}+{Key} [ErrorCode=HOTKEY_REGISTER_FAIL]",
+            id, binding.Modifiers, binding.Key);
+        return null;
     }
 
     public Result TryUpdateHotkeys(HotkeyCombo newWord, HotkeyCombo newBlock)
     {
-        var oldWord = _wordCombo;
-        var oldBlock = _blockCombo;
+        var old = Registration;
+        var word = new HotkeyBinding(newWord.Modifiers, newWord.Key);
+        var block = new HotkeyBinding(newBlock.Modifiers, newBlock.Key);
 
-        bool changeWord = !Matches(oldWord, newWord);
-        bool changeBlock = !Matches(oldBlock, newBlock);
+        bool changeWord = old.Word != word;
+        bool changeBlock = old.Block != block;
         if (!changeWord && !changeBlock) return Result.Ok();
 
         // Release only changed bindings, but release both first if the user is swapping keys.
@@ -100,32 +91,29 @@ public class DefaultHotkeyBroker : IHotkeyBroker, IDisposable
             _globalHotkeyService.Unregister(BlockId);
         }
         string? error = null;
-        if (changeWord && !Register(WordId, newWord))
-            error = $"Word hotkey conflict: {newWord.Modifiers}+{newWord.Key}";
-        else if (changeBlock && !Register(BlockId, newBlock))
-            error = $"Block hotkey conflict: {newBlock.Modifiers}+{newBlock.Key}";
+        if (changeWord && !Register(WordId, word))
+            error = $"Word hotkey conflict: {word.Modifiers}+{word.Key}";
+        else if (changeBlock && !Register(BlockId, block))
+            error = $"Block hotkey conflict: {block.Modifiers}+{block.Key}";
         if (error == null)
         {
-            _wordCombo = newWord;
-            _blockCombo = newBlock;
+            _registration = new(word, block);
             return Result.Ok();
         }
 
         if (changeWord) _globalHotkeyService.Unregister(WordId);
         if (changeBlock) _globalHotkeyService.Unregister(BlockId);
-        if (changeWord) _wordCombo = RestoreBinding(WordId, oldWord);
-        if (changeBlock) _blockCombo = RestoreBinding(BlockId, oldBlock);
-        if ((oldWord != null && _wordCombo == null) || (oldBlock != null && _blockCombo == null))
+        var restoredWord = changeWord ? RestoreBinding(WordId, old.Word) : old.Word;
+        var restoredBlock = changeBlock ? RestoreBinding(BlockId, old.Block) : old.Block;
+        _registration = new(restoredWord, restoredBlock);
+        if ((old.Word != null && restoredWord == null) || (old.Block != null && restoredBlock == null))
             error += "；部分原快捷键已无法恢复，请重新选择。";
         return Result.Fail(error);
     }
 
-    private static bool Matches(HotkeyCombo? current, HotkeyCombo requested) =>
-        current != null && current.Modifiers == requested.Modifiers && current.Key == requested.Key;
-
-    private HotkeyCombo? RestoreBinding(int id, HotkeyCombo? old)
+    private HotkeyBinding? RestoreBinding(int id, HotkeyBinding? old)
     {
-        if (old == null || Register(id, old)) return old;
+        if (old is not { } binding || Register(id, binding)) return old;
         _logger.LogWarning("Failed to restore hotkey {Id} [ErrorCode=HOTKEY_ROLLBACK_FAIL]", id);
         return null;
     }
@@ -135,8 +123,7 @@ public class DefaultHotkeyBroker : IHotkeyBroker, IDisposable
         try { _globalHotkeyService.Unregister(WordId); } catch (Exception ex) { _logger.LogDebug(ex, "[HotkeyBroker.UnregisterAll] Unregister WordId {Id} failed [ErrorCode=HOTKEY_UNREGISTER_FAIL]", WordId); }
         try { _globalHotkeyService.Unregister(BlockId); } catch (Exception ex) { _logger.LogDebug(ex, "[HotkeyBroker.UnregisterAll] Unregister BlockId {Id} failed [ErrorCode=HOTKEY_UNREGISTER_FAIL]", BlockId); }
         try { _globalHotkeyService.Unregister(EscId); } catch (Exception ex) { _logger.LogDebug(ex, "[HotkeyBroker.UnregisterAll] Unregister EscId {Id} failed [ErrorCode=HOTKEY_UNREGISTER_FAIL]", EscId); }
-        _wordCombo = null;
-        _blockCombo = null;
+        _registration = new(null, null);
         ResetBlockHold();
     }
 
@@ -168,24 +155,10 @@ public class DefaultHotkeyBroker : IHotkeyBroker, IDisposable
         try
         {
             // 自身已注册的组合不视为冲突（Win32 RegisterHotKey 同句柄下同组合+异ID必失败）
-            if (_wordCombo != null &&
-                _wordCombo.Modifiers == mods &&
-                _wordCombo.Key == key)
-            {
+            var registration = Registration;
+            var binding = new HotkeyBinding(mods, key);
+            if (registration.Word == binding || registration.Block == binding)
                 return true;
-            }
-            if (_blockCombo != null &&
-                _blockCombo.Modifiers == mods &&
-                _blockCombo.Key == key)
-            {
-                return true;
-            }
-            if (_escCombo != null &&
-                _escCombo.Modifiers == mods &&
-                _escCombo.Key == key)
-            {
-                return true;
-            }
 
             bool ok = _globalHotkeyService.Register(probeId, mods, key);
             if (ok)
@@ -201,7 +174,7 @@ public class DefaultHotkeyBroker : IHotkeyBroker, IDisposable
         }
     }
 
-    private bool Register(int id, HotkeyCombo c)
+    private bool Register(int id, HotkeyBinding c)
     {
         try { return _globalHotkeyService.Register(id, c.Modifiers, c.Key); }
         catch (Exception ex)

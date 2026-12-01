@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Platform.Hotkeys;
 using Xunit;
@@ -37,6 +38,8 @@ public class HotkeyBrokerConflictTests
 
         Assert.False(result.IsSuccess);
         Assert.DoesNotContain(DefaultHotkeyBroker.WordId, service.UnregisterCalls);
+        Assert.Equal(new HotkeyBinding(HotkeyModifiers.Alt, KeyboardKey.D1), broker.Registration.Word);
+        Assert.Null(broker.Registration.Block);
         Assert.False(broker.Probe(settings.BlockHotkey.Modifiers, settings.BlockHotkey.Key));
         Assert.True(broker.Probe(settings.WordHotkey.Modifiers, settings.WordHotkey.Key));
     }
@@ -112,6 +115,8 @@ public class HotkeyBrokerConflictTests
 
         Assert.False(result.IsSuccess);
         Assert.Contains("Block hotkey conflict", result.ErrorMessage);
+        Assert.Equal(new HotkeyRegistration(new(HotkeyModifiers.Alt, KeyboardKey.D1), new(HotkeyModifiers.Alt, KeyboardKey.D2)),
+            broker.Registration);
 
         var registerIds = fakeHotkey.RegisterCalls.Select(c => c.Id).ToList();
 

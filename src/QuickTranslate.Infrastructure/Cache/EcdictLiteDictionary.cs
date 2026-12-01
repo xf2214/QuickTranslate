@@ -68,18 +68,40 @@ public class EcdictLiteDictionary : ILocalDictionary
         var snapshot = _snapshot.Value;
         if (TryFindExact(snapshot, key, out entry)) return true;
 
-        // Only remove sentence punctuation and wrappers on a miss. Preserve symbols
-        // that are part of identifiers, such as a leading dot or trailing + or #.
         int start = 0;
-        int end = key.Length;
-        while (start < end && (IsWrapper(key[start]) || char.IsWhiteSpace(key[start]))) start++;
-        while (end > start && (IsWrapper(key[end - 1]) || char.IsWhiteSpace(key[end - 1]) ||
-            key[end - 1] is '.' or ',' or ';' or ':' or '!' or '?' or '…' or '。' or '，' or '；' or '：' or '！' or '？'))
-            end--;
+        while (start < key.Length && IsLeadingWrapper(key[start])) start++;
+        if (TryFindWithTrimmedEnding(snapshot, start, ref key, out entry)) return true;
 
-        if (start == end || (start == 0 && end == key.Length)) return false;
-        key = key[start..end];
-        return TryFindExact(snapshot, key, out entry);
+        // A leading dash can introduce text or be part of a dictionary entry.
+        // Try the wrapped entry with its dash before using it as a fallback separator.
+        if (start == key.Length || !IsDash(key[start])) return false;
+        do { start++; }
+        while (start < key.Length && (IsLeadingWrapper(key[start]) || IsDash(key[start])));
+        return TryFindWithTrimmedEnding(snapshot, start, ref key, out entry);
+    }
+
+    private static bool TryFindWithTrimmedEnding(DictionarySnapshot snapshot, int start, ref string key, out Entry entry)
+    {
+        entry = default;
+        int end = key.Length;
+        if (start == 0)
+        {
+            if (!IsTrailingDecoration(key[^1])) return false;
+            end--;
+        }
+
+        // Keep meaningful periods in abbreviations like “No.” when removing wrappers.
+        for (; end > start; end--)
+        {
+            string candidate = key[start..end];
+            if (TryFindExact(snapshot, candidate, out entry))
+            {
+                key = candidate;
+                return true;
+            }
+            if (!IsTrailingDecoration(key[end - 1])) break;
+        }
+        return false;
     }
 
     private static bool TryFindExact(DictionarySnapshot snapshot, string key, out Entry entry)
@@ -92,9 +114,14 @@ public class EcdictLiteDictionary : ILocalDictionary
         return trimmed.ToLowerInvariant();
     }
 
-    private static bool IsWrapper(char c) => c is '\'' or '"' ||
+    private static bool IsLeadingWrapper(char c) => c is '\'' or '"' || char.IsWhiteSpace(c) ||
         char.GetUnicodeCategory(c) is UnicodeCategory.OpenPunctuation or UnicodeCategory.ClosePunctuation or
             UnicodeCategory.InitialQuotePunctuation or UnicodeCategory.FinalQuotePunctuation;
+
+    private static bool IsDash(char c) => c is '–' or '—';
+
+    private static bool IsTrailingDecoration(char c) => IsLeadingWrapper(c) || IsDash(c) ||
+        c is '.' or ',' or ';' or ':' or '!' or '?' or '…' or '。' or '，' or '；' or '：' or '！' or '？';
 
     private static bool IsChineseTarget(string? lang)
     {

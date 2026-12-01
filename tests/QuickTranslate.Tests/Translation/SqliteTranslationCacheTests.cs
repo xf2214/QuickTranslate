@@ -154,4 +154,17 @@ public class SqliteTranslationCacheTests : IDisposable
             Assert.Equal("共享", fetched.TargetText);
         }
     }
+
+    [Fact]
+    public async Task ClearAllAsync_SucceedsForMemoryDatabaseWithoutWal()
+    {
+        using var cache = new SqliteTranslationCache(":memory:", 100, NullLogger<SqliteTranslationCache>.Instance);
+        var key = NKey("example", "zh-CN");
+        await cache.AddAsync(key, MakeResult(key, "example", "示例"));
+
+        await cache.ClearAllAsync();
+
+        Assert.Equal(0, await cache.GetCountAsync());
+        Assert.Null(await cache.TryGetAsync(key));
+    }
 }

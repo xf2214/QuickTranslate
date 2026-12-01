@@ -23,13 +23,19 @@ public class FakeHotkeyBroker : IHotkeyBroker
     public List<(HotkeyCombo Word, HotkeyCombo Block)> UpdateCalls { get; } = new();
     public int UnregisterAllCount { get; private set; }
     public Func<HotkeyModifiers, KeyboardKey, bool>? ProbeFunc { get; set; }
+    public HotkeyRegistration Registration { get; private set; } = new(null, null);
 
     public void RegisterDefaultsFromSettings(AppSettings settings)
-        => RegisterDefaultsCalls.Add(settings);
+    {
+        RegisterDefaultsCalls.Add(settings);
+        Registration = new(new(settings.WordHotkey.Modifiers, settings.WordHotkey.Key),
+            new(settings.BlockHotkey.Modifiers, settings.BlockHotkey.Key));
+    }
 
     public Result TryUpdateHotkeys(HotkeyCombo newWord, HotkeyCombo newBlock)
     {
         UpdateCalls.Add((newWord, newBlock));
+        Registration = new(new(newWord.Modifiers, newWord.Key), new(newBlock.Modifiers, newBlock.Key));
         return Result.Ok();
     }
 
@@ -38,7 +44,11 @@ public class FakeHotkeyBroker : IHotkeyBroker
         return ProbeFunc != null ? ProbeFunc(mods, key) : true;
     }
 
-    public void UnregisterAll() => UnregisterAllCount++;
+    public void UnregisterAll()
+    {
+        UnregisterAllCount++;
+        Registration = new(null, null);
+    }
 
     public void RaiseHotkeyFired(HotkeyEventType type)
         => HotkeyFired?.Invoke(this, new HotkeyEvent(type, DateTimeOffset.Now));

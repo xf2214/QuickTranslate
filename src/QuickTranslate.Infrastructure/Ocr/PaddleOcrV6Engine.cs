@@ -1510,12 +1510,11 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             boxes[i] = new PhysicalRect(b.X, ny1, b.Width, ny2 - ny1);
         }
 
-        // Sort by Y, then X (reading order)
-        boxes.Sort((a, b) =>
+        // Use the same reading order as the tiled detector path.
+        boxes.Sort(static (a, b) =>
         {
-            int dy = a.Y.CompareTo(b.Y);
-            if (Math.Abs(dy) > Math.Max(a.Height, b.Height) / 2) return dy;
-            return a.X.CompareTo(b.X);
+            int row = a.Top.CompareTo(b.Top);
+            return row != 0 ? row : a.Left.CompareTo(b.Left);
         });
 
         return boxes;

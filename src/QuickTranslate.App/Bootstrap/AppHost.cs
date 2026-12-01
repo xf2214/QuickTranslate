@@ -2,7 +2,6 @@ using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 using QuickTranslate.App.Coordination;
 using QuickTranslate.App.Services;
 using QuickTranslate.Core.Abstractions;
@@ -124,18 +123,15 @@ public static class AppHost
         // 其构造函数订阅 broker.HotkeyFired(Word) 的副作用因此从未生效，导致 Alt+1 热键
         // 触发后没有任何订阅者 → “按了没反应 / 保存成功但热键不生效”。
         // 这里显式解析一次以强制构造，使 Word 协调器完成 HotkeyFired(Word) 订阅。
-        var wordCoord = services.GetRequiredService<WordInteractionCoordinator>();
-        var settings = services.GetRequiredService<IOptions<AppSettings>>().Value;
+        services.GetRequiredService<WordInteractionCoordinator>();
         var logger = services.GetRequiredService<ILogger<WordInteractionCoordinator>>();
-        logger.LogDebug("WordInteractionCoordinator wired: {Hotkey} (Word) hotkey active",
-            $"{settings.WordHotkey.Modifiers}+{settings.WordHotkey.Key}");
+        logger.LogDebug("WordInteractionCoordinator subscribed to Word hotkey events");
     }
 
     private static void WireBlockHotkey(IServiceProvider services)
     {
         var broker = services.GetRequiredService<IHotkeyBroker>();
         var blockCoord = services.GetRequiredService<BlockInteractionCoordinator>();
-        var settings = services.GetRequiredService<IOptions<AppSettings>>().Value;
         var logger = services.GetRequiredService<ILogger<BlockInteractionCoordinator>>();
 
         services.GetRequiredService<WpfSelectionOverlayService>().MonitorDpiChanged += blockCoord.InvalidateRectangleMonitor;

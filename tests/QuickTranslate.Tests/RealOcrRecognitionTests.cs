@@ -314,6 +314,43 @@ public class RealOcrRecognitionTests
     }
 
     [Theory]
+    [InlineData(false, 155, 310)]
+    [InlineData(true, 155, 310)]
+    [InlineData(true, 112, 358)]
+    public async Task RecognizeBlock_PreservesIndentedParagraphWithShortTail(bool useBlockMarker, int x, int y)
+    {
+        if (!ModelsPresent) return;
+
+        string[] lines = ["An indented first line", "the next line ends with", "it."];
+        var region = new PhysicalRect(-720, 210, 1200, 720);
+        using var frame = new ScreenFrame(new Bitmap(region.Width, region.Height, PixelFormat.Format32bppArgb), region, MonitorId.Empty);
+        using (var graphics = Graphics.FromImage(frame.Bitmap))
+        using (var font = new Font("Segoe UI", 22, GraphicsUnit.Pixel))
+        using (var format = StringFormat.GenericTypographic)
+        {
+            graphics.Clear(Color.White);
+            graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            graphics.DrawString(lines[0], font, Brushes.Black, 128, 296, format);
+            graphics.DrawString(lines[1], font, Brushes.Black, 100, 320, format);
+            graphics.DrawString(lines[2], font, Brushes.Black, 100, 344, format);
+        }
+
+        var anchor = new PhysicalPoint(region.X + x, region.Y + y);
+        var band = useBlockMarker
+            ? new PhysicalRect(anchor.X - 1, anchor.Y - 120, 2, 240)
+            : new PhysicalRect(region.X, anchor.Y - 120, region.Width, 240);
+        using var engine = CreateEngine();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var layout = await engine.RecognizeAsync(frame, band, cts.Token, forceCpu: true);
+        var selection = new DefaultBlockSelector().SelectBlock(layout, anchor);
+
+        _out.WriteLine(string.Join("\n", layout.Lines.Select(line => $"{line.Box}: {line.Text}")));
+        Assert.Equal(lines, layout.Lines.Select(line => line.Text));
+        Assert.Equal(string.Join("\n", lines), selection.BlockText);
+        Assert.All(layout.Lines, line => Assert.True(selection.UnionBox.Contains(new PhysicalPoint(line.Box.Left, line.Box.Top))));
+    }
+
+    [Theory]
     [InlineData(2048, false)]
     [InlineData(2048, true)]
     [InlineData(2049, false)]

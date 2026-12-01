@@ -69,7 +69,7 @@ internal static class OcrRegionSelector
 
         var anchor = new PhysicalPoint(band.Left + band.Width / 2 - frameRegion.Left,
             band.Top + band.Height / 2 - frameRegion.Top);
-        PhysicalRect column = selected[0];
+        PhysicalRect anchorBox = selected[0];
         double bestDistanceSquared = double.PositiveInfinity;
         foreach (var box in selected)
         {
@@ -77,20 +77,62 @@ internal static class OcrRegionSelector
             if (distanceSquared < bestDistanceSquared)
             {
                 bestDistanceSquared = distanceSquared;
-                column = box;
+                anchorBox = box;
                 if (distanceSquared == 0) break;
             }
         }
 
         var options = SelectionOptions.Default;
-        double maxDistance = Math.Max(options.MaxAnchorDistanceBase, column.Height * options.BlockMaxAnchorDistanceFactor);
+        double maxDistance = Math.Max(options.MaxAnchorDistanceBase, anchorBox.Height * options.BlockMaxAnchorDistanceFactor);
         if (bestDistanceSquared > maxDistance * maxDistance)
             return selected;
 
-        // Intersect the actual anchor line's horizontal span, rather than
-        // requiring every row to include the cursor X: indented/short tail
-        // rows in a paragraph can be narrower than the pointer coordinate.
-        return selected.Where(box =>
-            Math.Min(box.Right, column.Right) > Math.Max(box.Left, column.Left)).ToList();
+        var overlapping = selected.FindAll(box => HorizontalOverlap(box, anchorBox) > 0);
+        if (overlapping.Count <= 1 || overlapping.Count == selected.Count)
+            return overlapping;
+
+        // An indented first line and a short tail can miss each other. An
+        // intervening body row can connect them if it overlaps both. Use
+        // only direct anchor overlaps as support to prevent chain growth.
+        selected.RemoveAll(box => HorizontalOverlap(box, anchorBox) <= 0 &&
+            !HasSupportingRow(box, anchorBox, overlapping, options));
+        return selected;
     }
+
+    private static bool HasSupportingRow(
+        PhysicalRect box, PhysicalRect anchor, List<PhysicalRect> overlapping, SelectionOptions options)
+    {
+        float maxLeftDelta = anchor.Height * options.BlockMaxLeftEdgeDeltaFactor;
+        float minHeight = anchor.Height * options.BlockMinHeightRatio;
+        float maxHeight = anchor.Height * options.BlockMaxHeightRatio;
+        if (Math.Abs(box.Left - anchor.Left) > maxLeftDelta || box.Height < minHeight || box.Height > maxHeight)
+            return false;
+
+        float maxGap = anchor.Height * options.BlockMaxVerticalGapFactor;
+        int boxCenter = box.Top + box.Bottom;
+        int anchorCenter = anchor.Top + anchor.Bottom;
+        int firstCenter = Math.Min(boxCenter, anchorCenter);
+        int lastCenter = Math.Max(boxCenter, anchorCenter);
+        bool hasSupport = false;
+        foreach (var support in overlapping)
+        {
+            int supportCenter = support.Top + support.Bottom;
+            // A direct match on the same row takes priority over inference.
+            if (Math.Abs(boxCenter - supportCenter) < Math.Min(box.Height, support.Height))
+                return false;
+            if (hasSupport || supportCenter <= firstCenter || supportCenter >= lastCenter)
+                continue;
+
+            int verticalGap = Math.Max(box.Top, support.Top) - Math.Min(box.Bottom, support.Bottom);
+            hasSupport = verticalGap <= maxGap && support.Height >= minHeight && support.Height <= maxHeight &&
+                Math.Abs(box.Left - support.Left) <= maxLeftDelta &&
+                HorizontalOverlap(support, anchor) >= Math.Min(support.Width, anchor.Width) * options.BlockMinXOverlap &&
+                HorizontalOverlap(support, box) >= Math.Min(support.Width, box.Width) * options.BlockMinXOverlap;
+        }
+
+        return hasSupport;
+    }
+
+    private static int HorizontalOverlap(PhysicalRect a, PhysicalRect b) =>
+        Math.Min(a.Right, b.Right) - Math.Max(a.Left, b.Left);
 }

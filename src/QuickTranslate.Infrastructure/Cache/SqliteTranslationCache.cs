@@ -206,27 +206,29 @@ public class SqliteTranslationCache : ITranslationL2Cache, IDisposable
     {
         try
         {
+            ct.ThrowIfCancellationRequested();
             using (var cmd = _conn.CreateCommand())
             {
                 cmd.CommandText = "DELETE FROM translation_cache;";
                 cmd.ExecuteNonQuery();
             }
             _rowCount = 0;
-            ct.ThrowIfCancellationRequested();
-            try
+
+            // Once the delete commits, finish cleaning the files even if the caller stops waiting.
+            using var maintenance = _conn.CreateCommand();
+            maintenance.CommandText = "VACUUM;";
+            maintenance.ExecuteNonQuery();
+
+            maintenance.CommandText = "PRAGMA main.wal_checkpoint(TRUNCATE);";
+            // SQLite reports a blocked checkpoint through the first result column (1).
+            // A database without a WAL also returns 0 here and needs no truncation.
+            if (maintenance.ExecuteScalar() is not 0L)
             {
-                using var vacCmd = _conn.CreateCommand();
-                vacCmd.CommandText = "VACUUM;";
-                vacCmd.ExecuteNonQuery();
-            }
-            catch (Exception ex) when (IsRecoverable(ex))
-            {
-                LogFailure("CACHE_L2_VACUUM", ex);
+                throw new IOException("Could not truncate the translation cache write-ahead log.");
             }
         }
         catch (Exception ex) when (IsRecoverable(ex))
         {
-            ct.ThrowIfCancellationRequested();
             LogFailure("CACHE_L2_CLEAR", ex);
             throw;
         }

@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using QuickTranslate.App.ViewModels;
 using QuickTranslate.App.Windows;
+using QuickTranslate.App.Windows.Controls;
 using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Infrastructure.Ocr;
@@ -14,6 +15,9 @@ namespace QuickTranslate.App.Bootstrap;
 
 public static class StartupSplashCoordinator
 {
+    private const int HotkeysCheckIndex = 4;
+    private const string UnknownHotkeysDetail = "无法确认快捷键状态，请在托盘设置中检查。";
+
     private static readonly string[] PendingDetails =
     {
         "正在检测分辨率与显示器布局",
@@ -99,19 +103,21 @@ public static class StartupSplashCoordinator
 
                     await Task.Delay(140).ConfigureAwait(false);
 
-                    string detail = ProbeDetail(i, sp, logger);
+                    var (status, detail) = i == HotkeysCheckIndex
+                        ? ProbeHotkeys(sp)
+                        : (StartupCheckStatus.Success, ProbeDetail(i, sp, logger));
 
-                    // 成功细化
-                    splash.UpdateCheck(i, StartupCheckStatus.Success, detail);
+                    splash.UpdateCheck(i, status, detail);
                     splash.SetProgress((double)(i + 1) / 7);
-                    logger.LogInformation("StartupCheck {Index} {Title} -> {Status} {Detail}", i, title, "Success", detail);
+                    logger.LogInformation("StartupCheck {Index} {Title} -> {Status} {Detail}", i, title, status, detail);
                 }
                 catch (Exception ex)
                 {
                     logger.LogDebug(ex, "[StartupSplash] check {Index} failed [ErrorCode=SPLASH_CHECK_FAIL]", i);
-                    try { splash.UpdateCheck(i, StartupCheckStatus.Warning, "检测跳过 · 不影响使用"); } catch { }
+                    var detail = i == HotkeysCheckIndex ? UnknownHotkeysDetail : "检测跳过 · 不影响使用";
+                    try { splash.UpdateCheck(i, StartupCheckStatus.Warning, detail); } catch { }
                     try { splash.SetProgress((double)(i + 1) / 7); } catch { }
-                    logger.LogInformation("StartupCheck {Index} {Title} -> {Status} {Detail}", i, title, "Warning", "检测跳过 · 不影响使用");
+                    logger.LogInformation("StartupCheck {Index} {Title} -> {Status} {Detail}", i, title, StartupCheckStatus.Warning, detail);
                 }
             }
 
@@ -146,7 +152,6 @@ public static class StartupSplashCoordinator
                 case 1: return ProbeDpi(sp);
                 case 2: return ProbeOcrModel(sp);
                 case 3: return ProbeTranslationApi(sp);
-                case 4: return ProbeHotkeys(sp);
                 case 5: return ProbeCache(sp);
                 case 6: return ProbeAppearance(sp);
                 default: return "已就绪";
@@ -239,18 +244,26 @@ public static class StartupSplashCoordinator
         return "待配置 · 可在设置中完成";
     }
 
-    private static string ProbeHotkeys(IServiceProvider sp)
+    internal static (StartupCheckStatus Status, string Detail) ProbeHotkeys(IServiceProvider sp)
     {
-        try
-        {
-            var settings = sp.GetService<IOptions<AppSettings>>()?.Value;
-            if (settings != null)
-            {
-                return $"{settings.WordHotkey.Modifiers}+{settings.WordHotkey.Key} / {settings.BlockHotkey.Modifiers}+{settings.BlockHotkey.Key} · 可用";
-            }
-        }
-        catch { }
-        return "Alt+1 / Alt+2 · 可用";
+        var registration = sp.GetService<IHotkeyBroker>()?.Registration;
+        if (registration is null) return (StartupCheckStatus.Warning, UnknownHotkeysDetail);
+
+        var settings = sp.GetService<IOptions<AppSettings>>()?.Value;
+        string word = FormatBinding("单词", registration.Word, settings?.WordHotkey);
+        string block = FormatBinding("区域", registration.Block, settings?.BlockHotkey);
+        if (registration.Word.HasValue && registration.Block.HasValue)
+            return (StartupCheckStatus.Success, $"{word} · {block}");
+
+        return (StartupCheckStatus.Warning, $"{word} · {block}。请在托盘设置中更换未注册的快捷键。");
+    }
+
+    private static string FormatBinding(string label, HotkeyBinding? actual, HotkeyCombo? requested)
+    {
+        if (actual is { } binding)
+            return $"{label} {HotkeyRecorder.FormatHotkey(binding.Modifiers, binding.Key)} 已注册";
+        if (requested is null) return $"{label}未注册";
+        return $"{label} {HotkeyRecorder.FormatHotkey(requested.Modifiers, requested.Key)} 未注册";
     }
 
     private static string ProbeCache(IServiceProvider sp)
