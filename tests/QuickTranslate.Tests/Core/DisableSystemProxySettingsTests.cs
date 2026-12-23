@@ -144,17 +144,14 @@ public class DisableSystemProxySettingsTests
             services.AddLogging();
             var appSettings = Options.Create(new AppSettings { DisableSystemProxy = disable });
             services.AddSingleton<IOptions<AppSettings>>(appSettings);
-            var cfg = new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build();
-            services.AddTranslationProvider(cfg);
+            services.AddTranslationProvider();
 
             var sp = services.BuildServiceProvider();
 
             var factory = sp.GetRequiredService<IHttpClientFactory>();
             var customClient = factory.CreateClient(nameof(QuickTranslate.Infrastructure.Translation.CustomOpenAiTranslationProvider));
-            var qwenClient = factory.CreateClient(nameof(QuickTranslate.Infrastructure.Translation.QwenMtTranslationProvider));
 
             Assert.NotNull(customClient);
-            Assert.NotNull(qwenClient);
 
             var handler = ProxyTestHelper.CreateHandler(new AppSettings { DisableSystemProxy = disable });
             Assert.Equal(!disable, ((SocketsHttpHandler)handler).UseProxy);

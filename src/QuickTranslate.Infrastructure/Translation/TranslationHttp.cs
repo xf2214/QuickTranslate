@@ -7,7 +7,7 @@ namespace QuickTranslate.Infrastructure.Translation;
 internal static class TranslationHttp
 {
     public static async IAsyncEnumerable<TranslationChunk> SendAsync(HttpClient client,
-        HttpRequestMessage request, TimeSpan timeout, [EnumeratorCancellation] CancellationToken ct)
+        HttpRequestMessage request, TimeSpan timeout, [EnumeratorCancellation] CancellationToken ct, PromptCacheUsage? usage = null)
     {
         using var scope = CancellationTokenSource.CreateLinkedTokenSource(ct);
         scope.CancelAfter(timeout);
@@ -21,12 +21,12 @@ internal static class TranslationHttp
             throw TranslationException.FromHttpStatus((int)response.StatusCode);
         }
 
-        await using var chunks = OpenAiChatResponseReader.ReadAsync(response, scope.Token).GetAsyncEnumerator(scope.Token);
+        await using var chunks = OpenAiChatResponseReader.ReadAsync(response, scope.Token, usage).GetAsyncEnumerator(scope.Token);
         while (await GuardAsync(() => chunks.MoveNextAsync().AsTask(), ct, scope.Token).ConfigureAwait(false))
             yield return chunks.Current;
     }
 
-    private static async Task<T> GuardAsync<T>(Func<Task<T>> operation, CancellationToken caller, CancellationToken scope)
+    internal static async Task<T> GuardAsync<T>(Func<Task<T>> operation, CancellationToken caller, CancellationToken scope)
     {
         try { return await operation().ConfigureAwait(false); }
         catch (OperationCanceledException) when (caller.IsCancellationRequested) { throw new OperationCanceledException(caller); }

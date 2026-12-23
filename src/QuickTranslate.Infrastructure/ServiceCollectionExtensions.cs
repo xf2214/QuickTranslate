@@ -107,8 +107,7 @@ public static class ServiceCollectionExtensions
             var appDataProvider = sp.GetRequiredService<IAppDataProvider>();
             var appDataDir = appDataProvider.GetAppDataDirectory();
             var secretStore = sp.GetRequiredService<ISecretStore>();
-            var qwenBaseAddress = sp.GetRequiredService<IOptions<QwenMtOptions>>().Value.BaseAddress;
-            var mgr = new SettingsManager(appDataDir, secretStore, qwenBaseAddress,
+            var mgr = new SettingsManager(appDataDir, secretStore,
                 sp.GetRequiredService<ILogger<SettingsManager>>());
             var state = sp.GetRequiredService<SettingsLoadState>();
             state.LoadTask = mgr.LoadAsync();
@@ -172,7 +171,7 @@ public static class ServiceCollectionExtensions
         AddSelectionCore(services);
         AddCacheAndRouter(services);
         AddSqliteL2Cache(services, configuration);
-        AddTranslationProvider(services, configuration);
+        AddTranslationProvider(services);
         AddCoordinationServices(services);
         AddCacheCleanup(services);
 
@@ -210,31 +209,15 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
-    public static IServiceCollection AddTranslationProvider(this IServiceCollection services, IConfiguration configuration)
+    public static IServiceCollection AddTranslationProvider(this IServiceCollection services)
     {
-        services.AddOptions<QwenMtOptions>()
-            .Bind(configuration.GetSection("Qwen"))
-            .ValidateDataAnnotations();
-
         // 自定义大模型（OpenAI 兼容）：配置实时读取 AppSettings 单例（设置窗口保存后立即生效），
         // 因此不经过 IOptions 快照。请求 URL 使用绝对地址，不依赖 HttpClient.BaseAddress。
         services.AddHttpClient<CustomOpenAiTranslationProvider>()
             .RemoveAllLoggers()
             .ConfigurePrimaryHttpMessageHandler(sp => HttpProxyHelper.CreateHandler(sp.GetRequiredService<IOptions<AppSettings>>().Value));
 
-        services.AddHttpClient<QwenMtTranslationProvider>((sp, client) =>
-        {
-            var opts = sp.GetRequiredService<IOptions<QwenMtOptions>>().Value;
-            client.Timeout = opts.Timeout;
-        }).RemoveAllLoggers()
-            .ConfigurePrimaryHttpMessageHandler(sp => HttpProxyHelper.CreateHandler(sp.GetRequiredService<IOptions<AppSettings>>().Value));
-
-        // ITranslationProvider = 分发器：按设置在自定义大模型 / Qwen-MT 之间路由
-        services.AddSingleton<ITranslationProvider>(sp => new TranslationProviderDispatcher(
-            sp.GetRequiredService<IServiceScopeFactory>(), sp.GetRequiredService<IOptions<AppSettings>>(),
-            sp.GetRequiredService<IOptions<QwenMtOptions>>(),
-            sp.GetRequiredService<ILogger<TranslationProviderDispatcher>>()));
-
+        services.AddSingleton<ITranslationProvider, ScopedTranslationProvider>();
         return services;
     }
 

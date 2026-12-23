@@ -15,28 +15,49 @@ public class SettingsManager : ISettingsManager
 {
     private readonly string _settingsFilePath;
     private readonly ISecretStore _secretStore;
-    private readonly string _qwenBaseAddress;
     private readonly ILogger<SettingsManager> _logger;
     private AppSettings? _loadedSettings;
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
         WriteIndented = true,
-        Converters = { new JsonStringEnumConverter() },
+        Converters = { new QualityConverter(), new JsonStringEnumConverter() },
         TypeInfoResolverChain = { JsonContext.Default }
     };
 
+    // Keep the old numeric IDs and read Fast (0) as Balanced until the next save.
+    private sealed class QualityConverter : JsonConverter<TranslationQuality>
+    {
+        public override TranslationQuality Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+        {
+            var value = reader.TokenType switch
+            {
+                JsonTokenType.String => reader.GetString()?.Trim(),
+                JsonTokenType.Number => reader.GetInt32().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                _ => throw new JsonException()
+            };
+            return value?.ToLowerInvariant() switch
+            {
+                "fast" or "0" or "balanced" or "1" => TranslationQuality.Balanced,
+                "best" or "2" => TranslationQuality.Best,
+                _ => throw new JsonException("Unknown translation quality.")
+            };
+        }
+
+        public override void Write(Utf8JsonWriter writer, TranslationQuality value, JsonSerializerOptions options)
+            => writer.WriteStringValue(value.ToString());
+    }
+
     public SettingsManager(string appDataDirectory, ISecretStore secretStore,
-        string qwenBaseAddress = QwenMtOptions.DefaultBaseAddress, ILogger<SettingsManager>? logger = null)
+        ILogger<SettingsManager>? logger = null)
     {
         _settingsFilePath = Path.Combine(appDataDirectory, "settings.json");
         _secretStore = secretStore;
-        _qwenBaseAddress = qwenBaseAddress;
         _logger = logger ?? NullLogger<SettingsManager>.Instance;
     }
 
     public async Task<AppSettings> LoadAsync(CancellationToken ct = default)
     {
-        AppSettings settings;
+        AppSettings? settings;
         if (!File.Exists(_settingsFilePath))
         {
             settings = new AppSettings();
@@ -45,14 +66,23 @@ public class SettingsManager : ISettingsManager
         else
         {
             var json = await File.ReadAllTextAsync(_settingsFilePath, ct).ConfigureAwait(false);
-            settings = JsonSerializer.Deserialize<AppSettings>(json, SerializerOptions);
+            using var document = JsonDocument.Parse(json);
+            settings = document.RootElement.Deserialize<AppSettings>(SerializerOptions);
             if (settings == null)
             {
                 settings = new AppSettings();
                 await SaveAsync(settings, ct).ConfigureAwait(false);
             }
-            else if (settings.CustomLlmBaseUrl is { } address &&
-                     !string.Equals(address, ChatCompletionsEndpoint.WithoutQueryCredentials(address), StringComparison.Ordinal))
+            else if (settings.IsCustomLlmConfigured &&
+                     document.RootElement.TryGetProperty("TranslationProvider", out var previous) &&
+                     !string.Equals(previous.ToString(), "CustomOpenAi", StringComparison.OrdinalIgnoreCase) &&
+                     previous.ToString() != "0")
+            {
+                settings.PendingEndpointConfirmation = true;
+            }
+
+            if (settings.CustomLlmBaseUrl is { } address &&
+                !string.Equals(address, ChatCompletionsEndpoint.WithoutQueryCredentials(address), StringComparison.Ordinal))
             {
                 try
                 {
@@ -112,49 +142,47 @@ public class SettingsManager : ISettingsManager
         }
     }
 
-    private Uri? GetEndpoint(TranslationProviderKind provider, string? endpoint)
+    private static Uri? GetEndpoint(string? endpoint)
     {
         try
         {
-            return ChatCompletionsEndpoint.ForRequest(
-                provider == TranslationProviderKind.QwenMt ? _qwenBaseAddress : endpoint, authenticated: true);
+            return ChatCompletionsEndpoint.ForRequest(endpoint, authenticated: true);
         }
         catch (TranslationException) { return null; }
     }
 
-    private static string GetScope(TranslationProviderKind provider, Uri endpoint)
-        // Legacy values were saved globally without provenance. Leave them untouched and
-        // require re-entry for a concrete provider and endpoint.
-        => "translation." + TranslationCacheKey.Sha256Hex($"{provider}|{endpoint.AbsoluteUri}");
+    private static string GetScope(Uri endpoint)
+        // Keep the original DPAPI lookup key for previously configured custom endpoints.
+        => "translation." + TranslationCacheKey.Sha256Hex($"CustomOpenAi|{endpoint.AbsoluteUri}");
 
-    public void SetApiKey(TranslationProviderKind provider, string? endpoint, string? plainKey)
+    public void SetApiKey(string? endpoint, string? plainKey)
     {
         var key = ChatCompletionsEndpoint.NormalizeApiKey(plainKey);
-        var uri = GetEndpoint(provider, endpoint);
+        var uri = GetEndpoint(endpoint);
         if (uri is null)
         {
             if (key.Length != 0)
                 throw TranslationException.ConfigurationRequired("请为 API Key 配置有效的 HTTPS 地址");
             return;
         }
-        var scope = GetScope(provider, uri);
+        var scope = GetScope(uri);
         if (key.Length == 0) _secretStore.Delete(scope);
         else
         {
-            ChatCompletionsEndpoint.ValidateApiKey(key, provider, uri);
+            ChatCompletionsEndpoint.ValidateApiKey(key, uri);
             _secretStore.Save(scope, key);
         }
     }
 
-    public string? GetApiKey(TranslationProviderKind provider, string? endpoint)
-        => GetEndpoint(provider, endpoint) is { } uri ? ReadSecret(GetScope(provider, uri)) : null;
+    public string? GetApiKey(string? endpoint)
+        => GetEndpoint(endpoint) is { } uri ? ReadSecret(GetScope(uri)) : null;
 
     private void ResolveApiKey(AppSettings settings)
     {
         var snapshot = settings.CaptureTranslationSettings();
-        var endpoint = GetEndpoint(snapshot.Provider, snapshot.BaseUrl);
-        var key = endpoint is null ? null : ReadSecret(GetScope(snapshot.Provider, endpoint));
-        settings.SetResolvedApiKey(key, snapshot.Provider, key is null ? null : endpoint);
+        var endpoint = GetEndpoint(snapshot.BaseUrl);
+        var key = endpoint is null ? null : ReadSecret(GetScope(endpoint));
+        settings.SetResolvedApiKey(key, key is null ? null : endpoint);
     }
 
     private string? ReadSecret(string scope)
@@ -204,7 +232,7 @@ public class SettingsManager : ISettingsManager
 [JsonSerializable(typeof(AppSettings))]
 [JsonSerializable(typeof(HotkeyCombo))]
 [JsonSerializable(typeof(TranslationQuality))]
-[JsonSerializable(typeof(TranslationProviderKind))]
+[JsonSerializable(typeof(ReasoningEffort))]
 [JsonSerializable(typeof(HotkeyModifiers))]
 [JsonSerializable(typeof(KeyboardKey))]
 [JsonSerializable(typeof(Dictionary<string, JsonElement>))]

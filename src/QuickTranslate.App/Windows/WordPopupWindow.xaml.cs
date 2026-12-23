@@ -81,7 +81,7 @@ public partial class WordPopupWindow : Window, IFadeOutHideable, IPhysicalPlacem
     public void ApplyDisplayMode(bool detailed)
     {
         _detailed = detailed;
-        PopupChrome.ApplyFooterMode(SpeakButton, CopyButton, DismissButton, detailed);
+        PopupChrome.ApplyFooterMode(SpeakButton, CopyButton, detailed);
     }
 
     protected override void OnSourceInitialized(EventArgs e)

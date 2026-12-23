@@ -33,8 +33,11 @@ Use it with papers, PDFs, video subtitles, images, and app interfaces. The built
 
 **Set up online translation.** Right-click the tray icon and open **Settings (设置) → Translation service (翻译服务)**.
 
-- **Custom OpenAI-compatible service.** Enter the API URL, model ID, and API key. Select **Test connection (测试连接)**, then **Save settings (保存设置)**. For an unauthenticated local endpoint, turn off **Use API key authentication (使用 API Key 鉴权)**.
-- **Qwen-MT (Alibaba DashScope).** Enter your DashScope key and save.
+1. Enter an OpenAI-compatible API URL and key. For a local endpoint without authentication, turn off **Use API key authentication (使用 API Key 鉴权)**.
+2. Click **Fetch models (获取模型)** and choose a chat model. If the service has no model list, type the model ID.
+3. Leave **Reasoning effort (推理强度)** at the service default or choose a supported level. Click **Test connection (测试连接)**, then **Save settings (保存设置)**.
+
+If you used another translation service in a previous version, review and save the endpoint, model and authentication settings. Credentials from that service are never transferred automatically.
 
 Remote and authenticated services require HTTPS. [Provider setup guide](docs/ocr-models-and-custom-llm.md)
 

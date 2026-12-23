@@ -26,6 +26,8 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     private readonly ModelVersionVerifier _modelVerifier;
     private bool _dmlFailed;
     private bool _cpuReady;
+    internal int CpuWarmupCount { get; private set; }
+    private int _pendingRequests;
 
     // B 方案双 Holder：CPU 兜底常驻，DML 按开关创建。Word 强制 CPU，Block 按开关走 DML。
     private Lazy<Task<InferenceSessionsHolder>>? _cpuInitTask;
@@ -216,7 +218,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         lock (_recCacheLock)
         {
             // 帧换代 → 清空重建（与 det 缓存同生命周期策略）
-            if (!ReferenceEquals(_recCacheBitmap, bitmap) || _recCacheRegion != region ||
+            if (_recCache == null || !ReferenceEquals(_recCacheBitmap, bitmap) || _recCacheRegion != region ||
                 !ReferenceEquals(_recCacheWordDetections, wordDetections))
             {
                 _recCacheBitmap = bitmap;
@@ -399,6 +401,9 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                         GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
                         ExecutionMode = ExecutionMode.ORT_SEQUENTIAL
                     };
+                    // Short desktop requests share CPU time with the foreground application.
+                    cpuSo.IntraOpNumThreads = Math.Min(Environment.ProcessorCount, 8);
+                    cpuSo.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
                     try { cpuSo.AppendExecutionProvider_CPU(0); } catch { }
 
                     try
@@ -616,6 +621,19 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             var cpuHolder = await _cpuInitTask.Value.WaitAsync(ct).ConfigureAwait(false);
             if (cpuHolder.DetSession == null)
                 throw OcrException.ModelLoadFailed("CPU Det session not initialized");
+            if (!cpuHolder.Warmed && cpuHolder.RecSession != null &&
+                Volatile.Read(ref _pendingRequests) == 0)
+            {
+                // Synthetic inputs only. Do not populate the detection or line caches.
+                using var det = RunDetectorInference(cpuHolder.DetSession, new float[3 * 64 * 192], 192, 64, ct);
+                if (Volatile.Read(ref _pendingRequests) == 0)
+                {
+                    _ = RunRecognizerBatch(cpuHolder.RecSession, new float[3 * RecH * 160],
+                        1, 160, cpuHolder.CharDictionary, ct);
+                    cpuHolder.Warmed = true;
+                    CpuWarmupCount++;
+                }
+            }
             _logger.LogInformation("OCR WarmUp: CPU holder ready (EP={EP})", _activeExecutionProvider);
             if (_dmlInitTask != null)
             {
@@ -663,6 +681,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
     private async Task<OcrLayoutResult> RecognizeWithGateAsync(ScreenFrame frame, PhysicalRect? focusBand,
         bool forceCpu, bool explicitRectangle, CancellationToken ct, PhysicalPoint? wordAnchor = null)
     {
+        Interlocked.Increment(ref _pendingRequests);
         try
         {
             using var lease = await _operationGate.EnterAsync(ct).ConfigureAwait(false);
@@ -671,6 +690,10 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         catch (OperationCanceledException oce)
         {
             throw OcrException.Cancelled(oce.Message, oce);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pendingRequests);
         }
     }
 
@@ -755,7 +778,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                 {
                     ct.ThrowIfCancellationRequested();
                     var detectorStart = sw.Elapsed;
-                    using var outputs = RunDetectorInference(holder.DetSession, detInput, detInputW, detInputH);
+                    using var outputs = RunDetectorInference(holder.DetSession, detInput, detInputW, detInputH, ct);
                     detectorElapsed += sw.Elapsed - detectorStart;
                     ct.ThrowIfCancellationRequested();
 
@@ -810,9 +833,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             ct.ThrowIfCancellationRequested();
 
             // ===== CLASSIFIER + RECOGNIZER (per box) =====
-            // 串行执行：ORT 单次推理已用满 CPU 核（AppendExecutionProvider_CPU 默认 intra-op），
-            // 低核数机器上多行并行反而因线程超订导致 RecognizerMs 恶化 3-4 倍（实测 8-16s）。
-            // 提速改由焦点带过滤（减少行数）承担。
+            // 批次间串行，批内由 ONNX Runtime 调度线程。
             var recCacheHits = 0;
 
             // RecBox = 词框/行框坐标系实际对应的框（原 det 框或主墨水带裁剪后的子框，
@@ -828,9 +849,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                 Bitmap BaseSource,
                 PhysicalRect RecBox,
                 float ClsAngle,
-                bool ClsNeedRotate,
-                Bitmap? BandBmp,
-                Bitmap? OrientedBmp)>();
+                bool ClsNeedRotate)>();
 
             try
             {
@@ -889,7 +908,6 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                     var recBox = box;
 
                     Bitmap? bandBmp = null;
-                    Bitmap? orientedBmp = null;
                     Bitmap baseSource = enhancedBmp;
                     if (bandCropped)
                     {
@@ -909,28 +927,27 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                     }
 
                     // ===== CLASSIFIER (optional) =====
-                    var clsStart = sw.Elapsed;
-                    float clsAngle = 0f;
-                    bool clsNeedRotate = false;
-                    if (holder.ClsSession != null)
+                    try
                     {
-                        var clsInput = PreprocessCls(baseSource);
-                        try
+                        var clsStart = sw.Elapsed;
+                        float clsAngle = 0f;
+                        bool clsNeedRotate = false;
+                        if (holder.ClsSession != null)
                         {
-                            (clsAngle, clsNeedRotate) = RunClassifier(holder.ClsSession, clsInput);
+                            var clsInput = PreprocessCls(baseSource);
+                            try
+                            {
+                                (clsAngle, clsNeedRotate) = RunClassifier(holder.ClsSession, clsInput, ct);
+                            }
+                            finally { ArrayPool<float>.Shared.Return(clsInput); }
                         }
-                        finally
-                        {
-                            // [池化] chw 归还：RunClassifier 内 using 已释放 outputs，数组再无引用。
-                            ArrayPool<float>.Shared.Return(clsInput);
-                        }
+                        classifierTotal += sw.Elapsed - clsStart;
+                        var rotated = clsNeedRotate ? Rotate180(baseSource) : null;
+                        var recSource = rotated ?? bandBmp ?? (Bitmap)enhancedBmp.Clone();
+                        prepLines.Add((lineIdx, box, recSource, recBox, clsAngle, clsNeedRotate));
+                        if (ReferenceEquals(recSource, bandBmp)) bandBmp = null; // owned by prepLines
                     }
-                    classifierTotal += sw.Elapsed - clsStart;
-
-                    if (clsNeedRotate) orientedBmp = Rotate180(baseSource);
-                    var recSource = orientedBmp ?? (bandBmp != null ? bandBmp : (Bitmap)enhancedBmp.Clone());
-
-                    prepLines.Add((lineIdx, box, recSource, recBox, clsAngle, clsNeedRotate, bandBmp, orientedBmp));
+                    finally { bandBmp?.Dispose(); }
                 }
 
                 LastRecCacheHits = recCacheHits;
@@ -951,7 +968,17 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                     ct.ThrowIfCancellationRequested();
                     int bCount = Math.Min(MaxRecBatchSize, prepLines.Count - bStart);
 
-                    var recInputs = new (float[] Input, int Width)[bCount];
+                    // Plan the final shape first. Keep the same width and padding for
+                    // every line: changing right context can change CTC output.
+                    int maxWidth = 0;
+                    for (int k = 0; k < bCount; k++)
+                    {
+                        int index = recognitionOrder?[bStart + k] ?? bStart + k;
+                        maxWidth = Math.Max(maxWidth, GetRecognizerInputWidth(prepLines[index].BaseSource, out _));
+                    }
+                    int batchWidth = RecognizerBatchPlanner.AlignTensorWidth(maxWidth);
+                    int rowSize = 3 * RecH * batchWidth;
+                    var batchInput = ArrayPool<float>.Shared.Rent(bCount * rowSize);
                     (string Text, float Confidence)[] batchDecoded;
                     TimeSpan recStart;
                     try
@@ -959,20 +986,16 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                         for (int k = 0; k < bCount; k++)
                         {
                             ct.ThrowIfCancellationRequested();
-                            int prepIndex = recognitionOrder?[bStart + k] ?? bStart + k;
-                            recInputs[k] = PreprocessRec(prepLines[prepIndex].BaseSource);
+                            int index = recognitionOrder?[bStart + k] ?? bStart + k;
+                            PreprocessRec(prepLines[index].BaseSource, batchInput.AsSpan(k * rowSize, rowSize), batchWidth);
                         }
-
-                        ct.ThrowIfCancellationRequested();
                         recStart = sw.Elapsed;
-                        batchDecoded = RunRecognizerBatch(holder.RecSession, recInputs, holder.CharDictionary);
+                        batchDecoded = RunRecognizerBatch(holder.RecSession, batchInput, bCount, batchWidth,
+                            holder.CharDictionary, ct);
                     }
                     finally
                     {
-                        foreach (var ri in recInputs)
-                        {
-                            if (ri.Input is not null) ArrayPool<float>.Shared.Return(ri.Input);
-                        }
+                        ArrayPool<float>.Shared.Return(batchInput);
                     }
                     recognizerTotal += sw.Elapsed - recStart;
 
@@ -1042,8 +1065,6 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
                 foreach (var item in prepLines)
                 {
                     item.BaseSource.Dispose();
-                    item.BandBmp?.Dispose();
-                    item.OrientedBmp?.Dispose();
                 }
             }
 
@@ -1300,9 +1321,28 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         return (chw, scaleW, scaleH, inputW, inputH);
     }
 
+    private static IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunInference(
+        InferenceSession session, NamedOnnxValue input, CancellationToken ct)
+    {
+        if (!ct.CanBeCanceled) return session.Run([input]);
+        ct.ThrowIfCancellationRequested();
+        // Terminate belongs to a single Run, never to a shared session. Unregister
+        // before freeing the native options, even when cancellation races completion.
+        using var options = new RunOptions();
+        using var registration = ct.UnsafeRegister(static state => ((RunOptions)state!).Terminate = true, options);
+        try
+        {
+            return session.Run([input], session.OutputNames, options);
+        }
+        catch (OnnxRuntimeException ex) when (ct.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("OCR inference cancelled", ex, ct);
+        }
+    }
+
     private static IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunDetectorInference(
         InferenceSession session, float[] input,
-        int inputW, int inputH)
+        int inputW, int inputH, CancellationToken ct)
     {
         var inputMeta = session.InputMetadata;
         var inputName = inputMeta.Keys.First();
@@ -1310,7 +1350,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
 
         var tensor = new DenseTensor<float>(input.AsMemory(0, 3 * inputH * inputW), dims);
         var inputValues = NamedOnnxValue.CreateFromTensor(inputName, tensor);
-        return session.Run(new[] { inputValues });
+        return RunInference(session, inputValues, ct);
     }
 
     internal static List<PhysicalRect> DbPostprocess(
@@ -1636,14 +1676,14 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         return chw;
     }
 
-    private static (float Angle, bool NeedRotate) RunClassifier(InferenceSession session, float[] input)
+    private static (float Angle, bool NeedRotate) RunClassifier(InferenceSession session, float[] input, CancellationToken ct)
     {
         var inputName = session.InputMetadata.Keys.First();
         var dims = new[] { 1, 3, ClsH, ClsW };
         // [池化] 同 RunDetector：租借数组可能超长，切片到精确张量长度后零拷贝包装。
         var tensor = new DenseTensor<float>(input.AsMemory(0, 3 * ClsH * ClsW), dims);
         var inputValues = NamedOnnxValue.CreateFromTensor(inputName, tensor);
-        using var outputs = session.Run(new[] { inputValues });
+        using var outputs = RunInference(session, inputValues, ct);
         var arr = outputs.First().AsTensor<float>().ToArray();
 
         // Output shape [1, 2]; label 0 = 0 deg, label 1 = 180 deg
@@ -1678,7 +1718,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
         return (targetWidth + 3) / 4 * 4;
     }
 
-    private static (float[] Input, int Width) PreprocessRec(Bitmap src)
+    internal static void PreprocessRec(Bitmap src, Span<float> chw, int batchWidth)
     {
         // 高度固定 RecH，宽度按纵横比缩放（与 PaddleOCR RecResizeImg 一致），
         // 右侧不足部分保留黑色背景。历史 Bug：宽行被等比“压缩”到 320 宽，
@@ -1697,117 +1737,46 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
             g.DrawImage(src, new Rectangle(0, 0, drawW, RecH), 0, 0, src.Width, src.Height, GraphicsUnit.Pixel);
         }
 
-        // [池化] byte 仅方法内使用；chw 租借后逃逸给 RunRecognizer，
-        // 由调用方在推理完成后归还（rec 逐行串行执行，池命中率高）。
-        // rec 宽度可变（48..1280，/4 对齐），ArrayPool 按容量分桶租借天然适配。
         var bytes = ArrayPool<byte>.Shared.Rent(targetW * RecH * 4);
-        float[] chw;
         try
         {
             var bmpData = resized.LockBits(new Rectangle(0, 0, targetW, RecH), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             try { Marshal.Copy(bmpData.Scan0, bytes, 0, targetW * RecH * 4); }
             finally { resized.UnlockBits(bmpData); }
 
-            int hw = RecH * targetW;
-            chw = ArrayPool<float>.Shared.Rent(3 * hw);
-            for (int i = 0; i < hw; i++)
+            int plane = RecH * batchWidth;
+            for (int y = 0; y < RecH; y++)
             {
-                int bi = i * 4;
-                byte b = bytes[bi], g = bytes[bi + 1], r = bytes[bi + 2];
-                chw[i] = ((r / 255f) - RecMean[0]) / RecStd[0];
-                chw[hw + i] = ((g / 255f) - RecMean[1]) / RecStd[1];
-                chw[2 * hw + i] = ((b / 255f) - RecMean[2]) / RecStd[2];
+                int start = y * batchWidth;
+                for (int x = 0; x < targetW; x++)
+                {
+                    int bi = (y * targetW + x) * 4;
+                    int index = start + x;
+                    chw[index] = ((bytes[bi + 2] / 255f) - RecMean[0]) / RecStd[0];
+                    chw[plane + index] = ((bytes[bi + 1] / 255f) - RecMean[1]) / RecStd[1];
+                    chw[2 * plane + index] = ((bytes[bi] / 255f) - RecMean[2]) / RecStd[2];
+                }
+                for (int c = 0; c < 3; c++)
+                    chw.Slice(c * plane + start + targetW, batchWidth - targetW).Fill(-RecMean[c] / RecStd[c]);
             }
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(bytes);
         }
-        return (chw, targetW);
     }
 
     private const int MaxRecBatchSize = 8;
 
-    private static (string Text, float Confidence)[] RunRecognizerBatch(
-        InferenceSession session,
-        (float[] Input, int Width)[] inputs,
-        string[] dict)
+    private static (string Text, float Confidence)[] RunRecognizerBatch(InferenceSession session,
+        float[] input, int batchSize, int width, string[] dict, CancellationToken ct)
     {
-        if (inputs.Length == 0) return Array.Empty<(string Text, float Confidence)>();
-
-        int batchSize = inputs.Length;
-        int maxW = 0;
-        for (int i = 0; i < batchSize; i++)
-        {
-            if (inputs[i].Width > maxW) maxW = inputs[i].Width;
-        }
-        maxW = Math.Max(RecMinW, RecognizerBatchPlanner.AlignTensorWidth(maxW));
-
-        // 单样本且宽度已对齐时直接复用，零复制
-        if (batchSize == 1 && inputs[0].Width == maxW)
-        {
-            var (singleData, w) = inputs[0];
-            var inputName = session.InputMetadata.Keys.First();
-            var dims = new[] { 1, 3, RecH, w };
-            var tensor = new DenseTensor<float>(singleData.AsMemory(0, 3 * RecH * w), dims);
-            var inputValues = NamedOnnxValue.CreateFromTensor(inputName, tensor);
-            using var outputs = session.Run(new[] { inputValues });
-            return CtcGreedyDecoder.DecodeBatch(outputs.First().AsTensor<float>(), dict);
-        }
-
-        int itemHw = RecH * maxW;
-        int itemFloats = 3 * itemHw;
-        int totalFloats = batchSize * itemFloats;
-        var batchInput = ArrayPool<float>.Shared.Rent(totalFloats);
-
-        try
-        {
-            float padR = (0f - RecMean[0]) / RecStd[0];
-            float padG = (0f - RecMean[1]) / RecStd[1];
-            float padB = (0f - RecMean[2]) / RecStd[2];
-
-            for (int k = 0; k < batchSize; k++)
-            {
-                var (chw, targetW) = inputs[k];
-                int itemBase = k * itemFloats;
-                int hw = RecH * targetW;
-
-                for (int c = 0; c < 3; c++)
-                {
-                    int srcChBase = c * hw;
-                    int dstChBase = itemBase + c * itemHw;
-                    float padVal = c == 0 ? padR : (c == 1 ? padG : padB);
-
-                    for (int y = 0; y < RecH; y++)
-                    {
-                        int srcRow = srcChBase + y * targetW;
-                        int dstRow = dstChBase + y * maxW;
-                        chw.AsSpan(srcRow, targetW).CopyTo(batchInput.AsSpan(dstRow, targetW));
-                        if (maxW > targetW)
-                        {
-                            batchInput.AsSpan(dstRow + targetW, maxW - targetW).Fill(padVal);
-                        }
-                    }
-                }
-            }
-
-            var inputName = session.InputMetadata.Keys.First();
-            var dims = new[] { batchSize, 3, RecH, maxW };
-            var tensor = new DenseTensor<float>(batchInput.AsMemory(0, totalFloats), dims);
-            var inputValues = NamedOnnxValue.CreateFromTensor(inputName, tensor);
-            using var outputs = session.Run(new[] { inputValues });
-
-            return CtcGreedyDecoder.DecodeBatch(outputs.First().AsTensor<float>(), dict);
-        }
-        finally
-        {
-            ArrayPool<float>.Shared.Return(batchInput);
-        }
-    }
-
-    private static (string Text, float Confidence) RunRecognizer(InferenceSession session, (float[] Input, int Width) input, string[] dict)
-    {
-        return RunRecognizerBatch(session, new[] { input }, dict)[0];
+        var tensor = new DenseTensor<float>(input.AsMemory(0, batchSize * 3 * RecH * width),
+            [batchSize, 3, RecH, width]);
+        var value = NamedOnnxValue.CreateFromTensor(session.InputMetadata.Keys.First(), tensor);
+        using var outputs = RunInference(session, value, ct);
+        ct.ThrowIfCancellationRequested();
+        return CtcGreedyDecoder.DecodeBatch(outputs.First().AsTensor<float>(), dict);
     }
 
     // Preserve the existing internal entry point used by accuracy regression tests.
@@ -2158,6 +2127,7 @@ public class PaddleOcrV6Engine : IOcrEngine, IDisposable
 
     private class InferenceSessionsHolder
     {
+        public bool Warmed;
         public InferenceSession? DetSession;
         public InferenceSession? ClsSession;
         public InferenceSession? RecSession;

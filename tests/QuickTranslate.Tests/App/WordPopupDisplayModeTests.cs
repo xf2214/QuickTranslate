@@ -44,6 +44,31 @@ public class WordPopupDisplayModeTests
         if (error != null) throw new Xunit.Sdk.XunitException($"STA thread exception: {error.Message}", error);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CopyFeedbackRestoresToolbarColors(bool detailed)
+    {
+        RunSta(() =>
+        {
+            var w = new WordPopupWindow();
+            try
+            {
+                w.ApplyDisplayMode(detailed);
+                w.ApplyContent(MakeSel(), MakeTrans());
+                var normal = w.CopyButton.Background;
+                PopupChrome.ApplyCopyFeedback(w.CopyButton, detailed, true);
+                Assert.NotSame(normal, w.CopyButton.Background);
+                Assert.Same(PopupChrome.SuccessGreen, w.CopyButton.Foreground);
+                PopupChrome.ApplyCopyFeedback(w.CopyButton, detailed, false);
+                Assert.Same(normal, w.CopyButton.Background);
+                Assert.True(w.DismissButton.IsEnabled);
+                Assert.False(w.ShowActivated);
+            }
+            finally { w.Close(); }
+        });
+    }
+
     [Fact]
     public void Detailed_Dictionary_ShowsGreenDotAndWordLabel()
     {
@@ -83,7 +108,7 @@ public class WordPopupDisplayModeTests
             var txt = (TextBlock)w.FindName("MetaText");
             Assert.Equal(Visibility.Visible, metaRow!.Visibility);
             var fill = (SolidColorBrush)dot!.Fill;
-            Assert.Equal(Color.FromRgb(0x24, 0x5D, 0xC1), fill.Color);
+            Assert.Equal(Color.FromRgb(0x00, 0x6D, 0xE5), fill.Color);
             Assert.Equal("缓存", txt!.Text);
             w.Close();
         });
@@ -102,7 +127,7 @@ public class WordPopupDisplayModeTests
             var txt = (TextBlock)w.FindName("MetaText");
             Assert.Equal(Visibility.Visible, metaRow!.Visibility);
             var fill = (SolidColorBrush)dot!.Fill;
-            Assert.Equal(Color.FromRgb(0x47, 0x5B, 0x75), fill.Color);
+            Assert.Equal(Color.FromRgb(0x63, 0x63, 0x68), fill.Color);
             Assert.Equal("在线", txt!.Text);
             w.Close();
         });

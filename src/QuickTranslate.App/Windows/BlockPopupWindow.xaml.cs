@@ -44,6 +44,8 @@ public partial class BlockPopupWindow : Window, IFadeOutHideable, IPhysicalPlace
 
     // StringBuilder 累积流式译文：避免 FullText += delta 的 O(n²) 拷贝
     private readonly StringBuilder _fullText = new();
+    private readonly DispatcherTimer _streamTimer;
+    private const int StreamFrameMs = 24;
 
     public string FullText => _fullText.ToString();
 
@@ -68,6 +70,12 @@ public partial class BlockPopupWindow : Window, IFadeOutHideable, IPhysicalPlace
     public BlockPopupWindow()
     {
         InitializeComponent();
+        _streamTimer = new DispatcherTimer(DispatcherPriority.Render, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(StreamFrameMs)
+        };
+        _streamTimer.Tick += (_, _) => FlushStream();
+        Closed += (_, _) => _streamTimer.Stop();
 
         CopyButton.Click += OnCopyButtonClick;
         DismissButton.Click += OnDismissButtonClick;
@@ -149,7 +157,7 @@ public partial class BlockPopupWindow : Window, IFadeOutHideable, IPhysicalPlace
         }
         UpdateSourceSection();
         RenderTranslation();
-        PopupChrome.ApplyFooterMode(SpeakButton, CopyButton, DismissButton, detailed);
+        PopupChrome.ApplyFooterMode(SpeakButton, CopyButton, detailed);
         _copyFeedbackTimer?.Stop();
         PopupChrome.ApplyCopyFeedback(CopyButton, detailed, false);
     }
@@ -187,10 +195,21 @@ public partial class BlockPopupWindow : Window, IFadeOutHideable, IPhysicalPlace
 
     public void AppendChunk(string delta, bool followScroll = true)
     {
-        bool follow = followScroll && TranslationScroll.ScrollableHeight - TranslationScroll.VerticalOffset <= 24;
         _fullText.Append(delta);
         _isStreaming = true;
         _isError = false;
+        if (followScroll && DisplayText.Length > 0)
+        {
+            if (!_streamTimer.IsEnabled) _streamTimer.Start();
+            return;
+        }
+        FlushStream(followScroll);
+    }
+
+    private void FlushStream(bool followScroll = true)
+    {
+        _streamTimer.Stop();
+        bool follow = followScroll && TranslationScroll.ScrollableHeight - TranslationScroll.VerticalOffset <= 24;
         DisplayText = TranslationDisplayFormatter.ForBlock(FullText);
         RenderTranslation();
         if (follow)
@@ -234,12 +253,18 @@ public partial class BlockPopupWindow : Window, IFadeOutHideable, IPhysicalPlace
 
         _isStreaming = false;
         _autoHide.SetSuspended(false);
+        if (_streamTimer.IsEnabled)
+        {
+            FlushStream();
+            return;
+        }
         RenderTranslation();
         ContentGrew?.Invoke(this, EventArgs.Empty);
     }
 
     public void ResetContent(string? sourceText = null)
     {
+        _streamTimer.Stop();
         _interactive = false;
         _sourcePreviewText = sourceText;
         _fullText.Clear();
@@ -270,6 +295,7 @@ public partial class BlockPopupWindow : Window, IFadeOutHideable, IPhysicalPlace
 
     public void ShowError(string shortMessage)
     {
+        _streamTimer.Stop();
         _fullText.Clear();
         DisplayText = shortMessage;
         _isStreaming = false;
@@ -282,6 +308,7 @@ public partial class BlockPopupWindow : Window, IFadeOutHideable, IPhysicalPlace
     /// <summary>带淡出退场的隐藏（自动隐藏/服务收起链路统一入口）。</summary>
     public void HideWithFade()
     {
+        _streamTimer.Stop();
         if (!IsVisible)
             return;
 
@@ -302,6 +329,7 @@ public partial class BlockPopupWindow : Window, IFadeOutHideable, IPhysicalPlace
 
     private void OnCopyButtonClick(object sender, RoutedEventArgs e)
     {
+        if (_streamTimer.IsEnabled) FlushStream();
         bool copied = false;
         try
         {
@@ -375,6 +403,7 @@ public partial class BlockPopupWindow : Window, IFadeOutHideable, IPhysicalPlace
 
     private void OnSpeakButtonClick(object sender, RoutedEventArgs e)
     {
+        if (_streamTimer.IsEnabled) FlushStream();
         try
         {
             if (!_isError && DisplayText.Length > 0 && _textToSpeech != null)

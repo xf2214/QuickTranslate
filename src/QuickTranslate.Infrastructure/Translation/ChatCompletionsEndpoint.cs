@@ -1,6 +1,5 @@
 using System.Net;
 using System.Text;
-using QuickTranslate.Core.Options;
 using QuickTranslate.Core.Translation;
 
 namespace QuickTranslate.Infrastructure.Translation;
@@ -15,15 +14,13 @@ public static class ChatCompletionsEndpoint
         return key;
     }
 
-    internal static void ValidateApiKey(string apiKey, TranslationProviderKind provider, Uri endpoint,
-        (TranslationProviderKind Provider, Uri Endpoint)? storedScope = null)
+    internal static void ValidateApiKey(string apiKey, Uri endpoint, Uri? storedScope = null)
     {
         if (apiKey.Length == 0)
             throw TranslationException.ConfigurationRequired("缺少此服务的 API Key，请打开设置填写");
         if (apiKey.Any(c => c is < '!' or > '~'))
             throw TranslationException.ConfigurationRequired("API Key 格式无效，请检查设置");
-        if (storedScope is { } scope && (scope.Provider != provider ||
-            !StringComparer.Ordinal.Equals(scope.Endpoint.AbsoluteUri, endpoint.AbsoluteUri)))
+        if (storedScope != null && !StringComparer.Ordinal.Equals(storedScope.AbsoluteUri, endpoint.AbsoluteUri))
             throw TranslationException.ConfigurationRequired("当前翻译服务地址已更改，请重新填写 API Key");
     }
 

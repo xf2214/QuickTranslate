@@ -1,4 +1,4 @@
-using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Frozen;
 using System.Globalization;
 using System.Text;
@@ -48,41 +48,43 @@ public class EcdictLiteDictionary : ILocalDictionary
             return false;
         }
 
-        if (!TryFindEntry(word, out var key, out var entry))
+        if (!TryFindEntry(word, out var key, out var offset))
         {
             return false;
         }
 
+        var snapshot = _snapshot.Value;
+        var entry = offset < 0 ? snapshot.Overlay[key] : snapshot.Main.Decode(offset);
         result = BuildResult(word, targetLang, key, entry);
         return true;
     }
 
     public bool ContainsWord(string word) => TryFindEntry(word, out _, out _);
 
-    private bool TryFindEntry(string word, out string key, out Entry entry)
+    private bool TryFindEntry(string word, out string key, out int offset)
     {
         key = NormalizeKey(word);
-        entry = default;
+        offset = -1;
         if (key.Length == 0) return false;
 
         var snapshot = _snapshot.Value;
-        if (TryFindExact(snapshot, key, out entry)) return true;
+        if (TryFindExact(snapshot, key, out offset)) return true;
 
         int start = 0;
         while (start < key.Length && IsLeadingWrapper(key[start])) start++;
-        if (TryFindWithTrimmedEnding(snapshot, start, ref key, out entry)) return true;
+        if (TryFindWithTrimmedEnding(snapshot, start, ref key, out offset)) return true;
 
         // A leading dash can introduce text or be part of a dictionary entry.
         // Try the wrapped entry with its dash before using it as a fallback separator.
         if (start == key.Length || !IsDash(key[start])) return false;
         do { start++; }
         while (start < key.Length && (IsLeadingWrapper(key[start]) || IsDash(key[start])));
-        return TryFindWithTrimmedEnding(snapshot, start, ref key, out entry);
+        return TryFindWithTrimmedEnding(snapshot, start, ref key, out offset);
     }
 
-    private static bool TryFindWithTrimmedEnding(DictionarySnapshot snapshot, int start, ref string key, out Entry entry)
+    private static bool TryFindWithTrimmedEnding(DictionarySnapshot snapshot, int start, ref string key, out int offset)
     {
-        entry = default;
+        offset = -1;
         int end = key.Length;
         if (start == 0)
         {
@@ -94,7 +96,7 @@ public class EcdictLiteDictionary : ILocalDictionary
         for (; end > start; end--)
         {
             string candidate = key[start..end];
-            if (TryFindExact(snapshot, candidate, out entry))
+            if (TryFindExact(snapshot, candidate, out offset))
             {
                 key = candidate;
                 return true;
@@ -104,8 +106,11 @@ public class EcdictLiteDictionary : ILocalDictionary
         return false;
     }
 
-    private static bool TryFindExact(DictionarySnapshot snapshot, string key, out Entry entry)
-        => snapshot.Overlay.TryGetValue(key, out entry) || snapshot.Main.TryGetValue(key, out entry);
+    private static bool TryFindExact(DictionarySnapshot snapshot, string key, out int offset)
+    {
+        offset = -1;
+        return snapshot.Overlay.ContainsKey(key) || snapshot.Main.Offsets.TryGetValue(key, out offset);
+    }
 
     private static string NormalizeKey(string? word)
     {
@@ -153,7 +158,7 @@ public class EcdictLiteDictionary : ILocalDictionary
 
     private DictionarySnapshot LoadSnapshot()
     {
-        var main = new Dictionary<string, Entry>(StringComparer.Ordinal);
+        var main = new PackedIndex([], new Dictionary<string, int>(StringComparer.Ordinal));
         var overlay = new Dictionary<string, Entry>(StringComparer.Ordinal);
 
         // A corrupt override must not suppress a healthy deployed dictionary. Each
@@ -185,7 +190,7 @@ public class EcdictLiteDictionary : ILocalDictionary
         }
 
         return new DictionarySnapshot(
-            main.ToFrozenDictionary(StringComparer.Ordinal),
+            main,
             overlay.ToFrozenDictionary(StringComparer.Ordinal));
     }
 
@@ -220,55 +225,81 @@ public class EcdictLiteDictionary : ILocalDictionary
         return null;
     }
 
-    private static Dictionary<string, Entry> LoadPacked(string path)
+    // Retain a private immutable snapshot, so a replacement on disk cannot
+    // invalidate offsets. Only actual translations decode phonetics and meanings.
+    private sealed record PackedIndex(byte[] Bytes, Dictionary<string, int> Offsets)
     {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
-            bufferSize: 64 * 1024, FileOptions.SequentialScan);
-        if (stream.Length > MaxPackedBytes) throw new InvalidDataException("Packed file exceeds size limit");
-        using var reader = new BinaryReader(stream, StrictUtf8, leaveOpen: false);
+        public int Count => Offsets.Count;
 
-        // Keep both deployed v1 formats: 4-byte "1DCE" and 8-byte "ECDICT\0\0".
-        var magic = reader.ReadUInt32();
-        if (magic != 0x45434431 && (magic != 0x49444345 || reader.ReadUInt32() != 0x00005443))
-            throw new InvalidDataException("Bad packed magic");
-        if (reader.ReadInt32() != 1) throw new InvalidDataException("Unsupported packed version");
-        var count = reader.ReadInt32();
-        // Every record has three lengths plus nonempty word/translation payloads.
-        // Validate against the actual file before using an external count as capacity.
-        if (count <= 0 || count > 5_000_000 || (long)count * 14 > stream.Length - stream.Position)
-            throw new InvalidDataException("Invalid packed entry count");
-
-        var entries = new Dictionary<string, Entry>(count, StringComparer.Ordinal);
-        var buffer = ArrayPool<byte>.Shared.Rent(MaxTranslationBytes);
-        try
+        public Entry Decode(int offset)
         {
-            for (var i = 0; i < count; i++)
-            {
-                var word = ReadField(reader, buffer, MaxWordBytes, allowEmpty: false);
-                var phonetic = ReadField(reader, buffer, MaxPhoneticBytes, allowEmpty: true);
-                var translation = ReadField(reader, buffer, MaxTranslationBytes, allowEmpty: false);
-                var key = NormalizeKey(word);
-                if (key.Length == 0 || string.IsNullOrWhiteSpace(translation)) continue;
-                entries.TryAdd(key, new Entry(translation, string.IsNullOrWhiteSpace(phonetic) ? null : phonetic));
-            }
-            if (stream.Position != stream.Length) throw new InvalidDataException("Trailing packed data");
-            return entries;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
+            var phonetic = StrictUtf8.GetString(ReadField(Bytes, ref offset, MaxPhoneticBytes, true));
+            var translation = StrictUtf8.GetString(ReadField(Bytes, ref offset, MaxTranslationBytes, false));
+            return new Entry(translation, string.IsNullOrWhiteSpace(phonetic) ? null : phonetic);
         }
     }
 
-    private static string ReadField(BinaryReader reader, byte[] buffer, int maximumBytes, bool allowEmpty)
+    private static PackedIndex LoadPacked(string path)
     {
-        var length = reader.ReadInt32();
-        if (length < (allowEmpty ? 0 : 1) || length > maximumBytes)
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            bufferSize: 64 * 1024, FileOptions.SequentialScan);
+        long length = stream.Length;
+        if (length > MaxPackedBytes) throw new InvalidDataException("Packed file exceeds size limit");
+        var bytes = GC.AllocateUninitializedArray<byte>((int)length);
+        stream.ReadExactly(bytes);
+        int pos = 0;
+        var magic = ReadInt(bytes, ref pos);
+        if (magic != 0x45434431 && (magic != 0x49444345 || ReadInt(bytes, ref pos) != 0x00005443))
+            throw new InvalidDataException("Bad packed magic");
+        if (ReadInt(bytes, ref pos) != 1) throw new InvalidDataException("Unsupported packed version");
+        var count = ReadInt(bytes, ref pos);
+        if (count <= 0 || count > 5_000_000 || (long)count * 14 > length - pos)
+            throw new InvalidDataException("Invalid packed entry count");
+
+        var offsets = new Dictionary<string, int>(count, StringComparer.Ordinal);
+        for (int i = 0; i < count; i++)
+        {
+            var key = NormalizeKey(StrictUtf8.GetString(ReadField(bytes, ref pos, MaxWordBytes, false)));
+            int offset = pos;
+            var phonetic = ReadField(bytes, ref pos, MaxPhoneticBytes, true);
+            var translation = ReadField(bytes, ref pos, MaxTranslationBytes, false);
+            // Validate the entire candidate before publication, including ignored duplicates.
+            _ = StrictUtf8.GetCharCount(phonetic);
+            _ = StrictUtf8.GetCharCount(translation);
+            if (key.Length != 0 && !IsBlank(translation)) offsets.TryAdd(key, offset);
+        }
+        if (pos != length) throw new InvalidDataException("Trailing packed data");
+        return new PackedIndex(bytes, offsets);
+    }
+
+    private static bool IsBlank(ReadOnlySpan<byte> value)
+    {
+        while (!value.IsEmpty)
+        {
+            // StrictUtf8 already validated the buffer.
+            Rune.DecodeFromUtf8(value, out var rune, out int consumed);
+            if (!Rune.IsWhiteSpace(rune)) return false;
+            value = value[consumed..];
+        }
+        return true;
+    }
+
+    private static int ReadInt(byte[] bytes, ref int pos)
+    {
+        if (bytes.Length - pos < sizeof(int)) throw new InvalidDataException("Truncated packed data");
+        int value = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(pos));
+        pos += sizeof(int);
+        return value;
+    }
+
+    private static ReadOnlySpan<byte> ReadField(byte[] bytes, ref int pos, int maximumBytes, bool allowEmpty)
+    {
+        int length = ReadInt(bytes, ref pos);
+        if (length < (allowEmpty ? 0 : 1) || length > maximumBytes || length > bytes.Length - pos)
             throw new InvalidDataException("Invalid packed field length");
-        if (length == 0) return string.Empty;
-        var bytes = buffer.AsSpan(0, length);
-        reader.BaseStream.ReadExactly(bytes);
-        return StrictUtf8.GetString(bytes);
+        var field = bytes.AsSpan(pos, length);
+        pos += length;
+        return field;
     }
 
     private int LoadOverlay(Dictionary<string, Entry> dest)
@@ -329,12 +360,12 @@ public class EcdictLiteDictionary : ILocalDictionary
 
     private sealed class DictionarySnapshot
     {
-        public FrozenDictionary<string, Entry> Main { get; }
+        public PackedIndex Main { get; }
         public FrozenDictionary<string, Entry> Overlay { get; }
         public int TotalCount => Main.Count + Overlay.Count;
 
         public DictionarySnapshot(
-            FrozenDictionary<string, Entry> main,
+            PackedIndex main,
             FrozenDictionary<string, Entry> overlay)
         {
             Main = main;

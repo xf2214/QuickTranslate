@@ -101,7 +101,7 @@ public static class AppHost
 
             try
             {
-                // 触发 Lazy 词典快照加载（packed 解析 + FrozenDictionary 构建）
+                // 后台建立词条偏移索引，实际查询时才解码音标和释义。
                 _ = services.GetRequiredService<ILocalDictionary>().Count;
             }
             catch (Exception ex)

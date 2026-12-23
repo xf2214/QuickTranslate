@@ -50,12 +50,12 @@
     <SolidColorBrush x:Key="Danger" Color="#FF3B30"/>
     <SolidColorBrush x:Key="DangerBg" Color="#FFEBEA"/>
 
-    <SolidColorBrush x:Key="PopupText" Color="#14233B"/>
-    <SolidColorBrush x:Key="PopupSecondaryText" Color="#475B75"/>
-    <SolidColorBrush x:Key="PopupBorder" Color="#D7E2EF"/>
-    <SolidColorBrush x:Key="PopupSurface" Color="#F4F7FB"/>
-    <SolidColorBrush x:Key="PopupAccent" Color="#245DC1"/>
-    <SolidColorBrush x:Key="PopupAccentSurface" Color="#EAF2FF"/>
+    <SolidColorBrush x:Key="PopupText" Color="#1D1D1F"/>
+    <SolidColorBrush x:Key="PopupSecondaryText" Color="#636368"/>
+    <SolidColorBrush x:Key="PopupBorder" Color="#DEDDE1"/>
+    <SolidColorBrush x:Key="PopupSurface" Color="#F5F5F7"/>
+    <SolidColorBrush x:Key="PopupAccent" Color="#006DE5"/>
+    <SolidColorBrush x:Key="PopupAccentSurface" Color="#E8F2FF"/>
 
     <Style x:Key="PopupActionButton" TargetType="Button">
         <Setter Property="Background" Value="{StaticResource PopupSurface}"/>
@@ -80,13 +80,13 @@
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="Surface" Property="Background" Value="#E2EBF8"/>
+                            <Setter TargetName="Surface" Property="Background" Value="#E5E5EA"/>
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="Surface" Property="Background" Value="#D6E4F7"/>
+                            <Setter TargetName="Surface" Property="Background" Value="#D9E9FC"/>
                         </Trigger>
                         <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="Surface" Property="BorderBrush" Value="{StaticResource PopupAccent}"/>
+                            <Setter TargetName="Surface" Property="BorderBrush" Value="#003D89"/>
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter TargetName="Surface" Property="Opacity" Value="0.45"/>
@@ -97,19 +97,85 @@
         </Setter>
     </Style>
 
-    <Style x:Key="PopupCopyButton" TargetType="Button" BasedOn="{StaticResource PopupActionButton}">
-        <Setter Property="Background" Value="{StaticResource PopupAccentSurface}"/>
-        <Setter Property="Foreground" Value="{StaticResource PopupAccent}"/>
+    <Style x:Key="TranslationCard" TargetType="Border">
+        <Setter Property="CornerRadius" Value="12"/>
+        <Setter Property="BorderBrush" Value="#30000000"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Margin" Value="3,3,3,7"/>
+        <Setter Property="Padding" Value="13,10,13,0"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="UseLayoutRounding" Value="True"/>
+        <Setter Property="TextElement.FontFamily" Value="Segoe UI, Microsoft YaHei UI"/>
+        <Setter Property="Background">
+            <Setter.Value>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="0.35,1">
+                    <GradientStop Color="#FAF5F9FF" Offset="0"/>
+                    <GradientStop Color="#FEFFFFFF" Offset="0.6"/>
+                </LinearGradientBrush>
+            </Setter.Value>
+        </Setter>
+        <Setter Property="Effect">
+            <Setter.Value>
+                <DropShadowEffect BlurRadius="8" ShadowDepth="2" Opacity="0.22" Color="#161B29"/>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="TranslationToolbar" TargetType="Border">
+        <Setter Property="Margin" Value="-13,9,-13,0"/>
+        <Setter Property="Padding" Value="12,6"/>
+        <Setter Property="CornerRadius" Value="0,0,11,11"/>
+        <Setter Property="Background" Value="#F4F5F8"/>
+        <Setter Property="BorderBrush" Value="#18000000"/>
+        <Setter Property="BorderThickness" Value="0,1,0,0"/>
+    </Style>
+
+    <DataTemplate x:Key="TranslationActionLabel">
+        <StackPanel Orientation="Horizontal">
+            <TextBlock Text="{Binding Tag, RelativeSource={RelativeSource AncestorType=Button}}"
+                       FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="13"
+                       VerticalAlignment="Center" Margin="0,0,5,0"/>
+            <TextBlock Text="{Binding}" VerticalAlignment="Center"/>
+        </StackPanel>
+    </DataTemplate>
+
+    <Style x:Key="TranslationAction" TargetType="Button" BasedOn="{StaticResource PopupActionButton}">
+        <Setter Property="ContentTemplate" Value="{StaticResource TranslationActionLabel}"/>
+        <Setter Property="Background" Value="White"/>
+        <Setter Property="BorderBrush" Value="#20000000"/>
+        <Setter Property="Padding" Value="10,3"/>
+    </Style>
+
+    <Style x:Key="PopupCopyButton" TargetType="Button" BasedOn="{StaticResource TranslationAction}">
+        <Setter Property="Background" Value="{StaticResource PopupAccent}"/>
+        <Setter Property="Foreground" Value="White"/>
+        <Setter Property="BorderBrush" Value="Transparent"/>
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Foreground" Value="#004DAE"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+                <Setter Property="Foreground" Value="#004DAE"/>
+            </Trigger>
+        </Style.Triggers>
     </Style>
 
     <Style x:Key="PopupIconActionButton" TargetType="Button" BasedOn="{StaticResource PopupActionButton}">
-        <Setter Property="Width" Value="32"/>
+        <Setter Property="Width" Value="30"/>
         <Setter Property="Padding" Value="0"/>
+        <Setter Property="Background" Value="Transparent"/>
     </Style>
 
     <Style x:Key="PopupIconCopyButton" TargetType="Button" BasedOn="{StaticResource PopupIconActionButton}">
-        <Setter Property="Background" Value="{StaticResource PopupAccentSurface}"/>
+        <Setter Property="Background" Value="#DDEBFF"/>
         <Setter Property="Foreground" Value="{StaticResource PopupAccent}"/>
+    </Style>
+
+    <Style x:Key="TranslationClose" TargetType="Button" BasedOn="{StaticResource PopupIconActionButton}">
+        <Setter Property="Foreground" Value="{StaticResource PopupSecondaryText}"/>
+        <Setter Property="FontFamily" Value="Segoe Fluent Icons, Segoe MDL2 Assets"/>
+        <Setter Property="FontSize" Value="11"/>
+        <Setter Property="Content" Value="&#xE711;"/>
     </Style>
 
     <Style x:Key="PopupDismissButton" TargetType="Button" BasedOn="{StaticResource PopupActionButton}">

@@ -24,6 +24,25 @@ public class SecretStoreTests : IDisposable
         Directory.CreateDirectory(_testDir);
     }
 
+    [Theory]
+    [InlineData("\"Fast\"", TranslationQuality.Balanced)]
+    [InlineData("0", TranslationQuality.Balanced)]
+    [InlineData("1", TranslationQuality.Balanced)]
+    [InlineData("2", TranslationQuality.Best)]
+    [InlineData("\"Best\"", TranslationQuality.Best)]
+    public async Task Quality_LoadsLegacySettingsAndSavesCanonicalName(string value, TranslationQuality expected)
+    {
+        var path = Path.Combine(_testDir, "settings.json");
+        await File.WriteAllTextAsync(path, $$"""{"TranslationQuality":{{value}},"TargetLanguage":"ja"}""");
+        var manager = new SettingsManager(_testDir, CreateStore());
+        var settings = await manager.LoadAsync();
+        Assert.Equal(expected, settings.TranslationQuality);
+        Assert.Equal("ja", settings.TargetLanguage);
+        await manager.SaveAsync(settings);
+        using var json = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(path));
+        Assert.Equal(expected.ToString(), json.RootElement.GetProperty("TranslationQuality").GetString());
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_testDir, true); } catch { }
@@ -40,17 +59,18 @@ public class SecretStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task SettingsLoad_RepairsHistoricalCredentialQueryEvenWhenQwenIsActive()
+    public async Task SettingsLoad_RepairsHistoricalCredentialQueryForInactiveEndpoint()
     {
         var settingsPath = Path.Combine(_testDir, "settings.json");
         await File.WriteAllTextAsync(settingsPath, """
-            {"TranslationProvider":"QwenMt","TargetLanguage":"ja","CustomLlmBaseUrl":"https://test.example/v1?api-version=1&%61pi_key=test-only-value&route=alpha%2Bbeta"}
+            {"TranslationProvider":"QwenMt","TargetLanguage":"ja","CustomLlmModel":"inactive","CustomLlmBaseUrl":"https://test.example/v1?api-version=1&%61pi_key=test-only-value&route=alpha%2Bbeta"}
             """);
         var manager = new SettingsManager(_testDir, CreateStore());
 
         var settings = await manager.LoadAsync();
 
-        Assert.Equal(TranslationProviderKind.QwenMt, settings.TranslationProvider);
+        Assert.True(settings.PendingEndpointConfirmation);
+        Assert.True((await manager.LoadAsync()).PendingEndpointConfirmation);
         Assert.Equal("ja", settings.TargetLanguage);
         Assert.Equal("https://test.example/v1?api-version=1&route=alpha%2Bbeta", settings.CustomLlmBaseUrl);
         var file = await File.ReadAllTextAsync(settingsPath);
@@ -60,12 +80,11 @@ public class SecretStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task SettingsSave_DoesNotPersistCredentialQueryFromInactiveProvider()
+    public async Task SettingsSave_DoesNotPersistCredentialQuery()
     {
         var manager = new SettingsManager(_testDir, CreateStore());
         var settings = new AppSettings
         {
-            TranslationProvider = TranslationProviderKind.QwenMt,
             CustomLlmBaseUrl = "https://test.example/v1?api-version=1;access_token=test-only-value;route=alpha"
         };
 
@@ -118,11 +137,11 @@ public class SecretStoreTests : IDisposable
         const string secondEndpoint = "https://second.example.test/v1";
         var legacy = CreateStore("installation");
         var legacyManager = new SettingsManager(_testDir, legacy);
-        legacyManager.SetApiKey(TranslationProviderKind.CustomOpenAi, firstEndpoint, "test-scoped-to-migrate");
-        legacyManager.SetApiKey(TranslationProviderKind.CustomOpenAi, secondEndpoint, "test-older-key");
+        legacyManager.SetApiKey(firstEndpoint, "test-scoped-to-migrate");
+        legacyManager.SetApiKey(secondEndpoint, "test-older-key");
         legacy.Save("qwen.api.key", "test-unknown-scope");
         var existing = CreateStore("user");
-        new SettingsManager(_testDir, existing).SetApiKey(TranslationProviderKind.CustomOpenAi, secondEndpoint, "test-newer-key");
+        new SettingsManager(_testDir, existing).SetApiKey(secondEndpoint, "test-newer-key");
 
         DpapiCurrentUserSecretStore Reopen() => new(Options.Create(new SecretStoreOptions
         {
@@ -131,13 +150,13 @@ public class SecretStoreTests : IDisposable
 
         var migrated = Reopen();
         var manager = new SettingsManager(_testDir, migrated);
-        Assert.Equal("test-scoped-to-migrate", manager.GetApiKey(TranslationProviderKind.CustomOpenAi, firstEndpoint));
-        Assert.Equal("test-newer-key", manager.GetApiKey(TranslationProviderKind.CustomOpenAi, secondEndpoint));
+        Assert.Equal("test-scoped-to-migrate", manager.GetApiKey(firstEndpoint));
+        Assert.Equal("test-newer-key", manager.GetApiKey(secondEndpoint));
         Assert.False(migrated.Exists("qwen.api.key"));
         Assert.True(legacy.Exists("qwen.api.key"));
 
-        manager.SetApiKey(TranslationProviderKind.CustomOpenAi, firstEndpoint, null);
-        Assert.Null(new SettingsManager(_testDir, Reopen()).GetApiKey(TranslationProviderKind.CustomOpenAi, firstEndpoint));
+        manager.SetApiKey(firstEndpoint, null);
+        Assert.Null(new SettingsManager(_testDir, Reopen()).GetApiKey(firstEndpoint));
     }
 
     [Fact]
@@ -170,8 +189,8 @@ public class SecretStoreTests : IDisposable
 
         var previous = await manager.LoadAsync();
         Assert.Null(previous.ResolvedApiKey);
-        Assert.Null(manager.GetApiKey(TranslationProviderKind.CustomOpenAi, "https://old.example.test/v1"));
-        Assert.Null(manager.GetApiKey(TranslationProviderKind.CustomOpenAi, "https://new.example.test/v1"));
+        Assert.Null(manager.GetApiKey("https://old.example.test/v1"));
+        Assert.Null(manager.GetApiKey("https://new.example.test/v1"));
 
         previous.CustomLlmBaseUrl = "https://new.example.test/v1";
         await manager.SaveAsync(previous);
@@ -189,7 +208,7 @@ public class SecretStoreTests : IDisposable
             {"TranslationProvider":"CustomOpenAi","CustomLlmBaseUrl":"https://old.example.test/v1","CustomLlmModel":"test-model","TargetLanguage":"ja"}
             """);
         var manager = new SettingsManager(_testDir, store);
-        manager.SetApiKey(TranslationProviderKind.CustomOpenAi, "https://old.example.test/v1", "test-only-key");
+        manager.SetApiKey("https://old.example.test/v1", "test-only-key");
         var secretPath = Assert.Single(Directory.GetFiles(Path.Combine(_testDir, "store1"), "*.dpapi"));
         await File.WriteAllBytesAsync(secretPath, [1, 2, 3]);
 
@@ -198,48 +217,51 @@ public class SecretStoreTests : IDisposable
         Assert.Equal("ja", settings.TargetLanguage);
         Assert.Null(settings.ResolvedApiKey);
 
-        manager.SetApiKey(TranslationProviderKind.CustomOpenAi, settings.CustomLlmBaseUrl, "test-replacement");
+        manager.SetApiKey(settings.CustomLlmBaseUrl, "test-replacement");
         await manager.SaveAsync(settings);
         var restored = await new SettingsManager(_testDir, store).LoadAsync();
         Assert.Equal("test-replacement", restored.ResolvedApiKey);
     }
 
     [Fact]
-    public async Task ScopedKeys_AreSeparateForEachServiceAndEndpoint()
+    public async Task ScopedKeys_AreSeparateForEachEndpoint()
     {
         var store = CreateStore();
         const string endpoint = "https://same.example.test/v1";
-        var manager = new SettingsManager(_testDir, store, endpoint);
+        var manager = new SettingsManager(_testDir, store);
         var settings = new AppSettings { CustomLlmBaseUrl = endpoint, CustomLlmModel = "test-model" };
 
-        manager.SetApiKey(TranslationProviderKind.CustomOpenAi, endpoint, "test-custom-key");
-        manager.SetApiKey(TranslationProviderKind.QwenMt, null, "Bearer test-qwen-key");
+        manager.SetApiKey(endpoint, "test-custom-key");
         await manager.SaveAsync(settings);
 
-        var reopened = new SettingsManager(_testDir, store, endpoint);
+        var reopened = new SettingsManager(_testDir, store);
         Assert.Equal("test-custom-key", (await reopened.LoadAsync()).ResolvedApiKey);
         Assert.Equal("test-custom-key",
-            reopened.GetApiKey(TranslationProviderKind.CustomOpenAi, "https://SAME.example.test:443/v1/chat/completions/"));
-        Assert.Equal("test-qwen-key", reopened.GetApiKey(TranslationProviderKind.QwenMt, null));
-        Assert.Null(reopened.GetApiKey(TranslationProviderKind.CustomOpenAi, endpoint + "?route=other"));
+            reopened.GetApiKey("https://SAME.example.test:443/v1/chat/completions/"));
+        Assert.Null(reopened.GetApiKey(endpoint + "?route=other"));
 
-        reopened.SetApiKey(TranslationProviderKind.CustomOpenAi, endpoint, null);
-        Assert.Null(reopened.GetApiKey(TranslationProviderKind.CustomOpenAi, endpoint));
-        Assert.Equal("test-qwen-key", reopened.GetApiKey(TranslationProviderKind.QwenMt, null));
+        reopened.SetApiKey(endpoint, null);
+        Assert.Null(reopened.GetApiKey(endpoint));
     }
 
     [Fact]
-    public async Task LegacyQwenKeyWithNoRecordedEndpoint_IsNeverSentToAConfiguredOverride()
+    public async Task PreviousCustomSettings_KeepScopedKeyAndPersistReasoningWithoutProviderSelector()
     {
         var store = CreateStore();
-        await File.WriteAllTextAsync(Path.Combine(_testDir, "settings.json"), """
-            {"TranslationProvider":"QwenMt"}
+        var path = Path.Combine(_testDir, "settings.json");
+        await File.WriteAllTextAsync(path, """
+            {"TranslationProvider":"CustomOpenAi","CustomLlmBaseUrl":"https://example.test/v1","CustomLlmModel":"model"}
             """);
-        store.Save("qwen.api.key", "test-only-legacy-key");
-        var manager = new SettingsManager(_testDir, store, "https://other.example.test/v1");
-
-        Assert.Null((await manager.LoadAsync()).ResolvedApiKey);
-        Assert.Null(manager.GetApiKey(TranslationProviderKind.QwenMt, null));
+        store.Save("translation." + QuickTranslate.Core.Cache.TranslationCacheKey.Sha256Hex(
+            "CustomOpenAi|https://example.test/v1/chat/completions"), "test-only-key");
+        var manager = new SettingsManager(_testDir, store);
+        var settings = await manager.LoadAsync();
+        Assert.False(settings.PendingEndpointConfirmation);
+        Assert.Equal("test-only-key", settings.ResolvedApiKey);
+        settings.CustomLlmReasoningEffort = ReasoningEffort.XHigh;
+        await manager.SaveAsync(settings);
+        Assert.Equal(ReasoningEffort.XHigh, (await manager.LoadAsync()).CustomLlmReasoningEffort);
+        Assert.DoesNotContain("TranslationProvider", await File.ReadAllTextAsync(path), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -305,7 +327,7 @@ public class SecretStoreTests : IDisposable
     [Fact]
     public void Save_NoPlaintextInFile()
     {
-        var apiKey = "sk-qwen-test-api-key-abc123xyz789";
+        var apiKey = "sk-custom-test-api-key-abc123xyz789";
         var store = CreateStore("plaintext_check");
         store.Save("qwen.api.key", apiKey);
 
@@ -329,7 +351,7 @@ public class SecretStoreTests : IDisposable
         var tempStore = new DpapiCurrentUserSecretStore(tempStoreOpts);
         var sm = new SettingsManager(settingsDir, tempStore);
         var settings = new AppSettings { CustomLlmBaseUrl = "https://example.test/v1", CustomLlmModel = "test-model" };
-        sm.SetApiKey(settings.TranslationProvider, settings.CustomLlmBaseUrl, apiKey);
+        sm.SetApiKey(settings.CustomLlmBaseUrl, apiKey);
         sm.SaveAsync(settings).GetAwaiter().GetResult();
 
         var settingsJson = File.ReadAllText(Path.Combine(settingsDir, "settings.json"));

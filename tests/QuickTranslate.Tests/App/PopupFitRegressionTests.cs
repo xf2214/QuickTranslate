@@ -45,6 +45,68 @@ public class PopupFitRegressionTests
         Assert.True(passed);
     }
 
+    [Fact]
+    public void StreamingTimerFlushesPendingTextOnLiveDispatcher()
+    {
+        RunOnSta(() =>
+        {
+            var window = new BlockPopupWindow { ShowActivated = false, ShowInTaskbar = false,
+                Left = -30000, Top = -30000, Width = 400, Height = 220 };
+            var frame = new System.Windows.Threading.DispatcherFrame();
+            var timeout = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            timeout.Tick += (_, _) => frame.Continue = false;
+            try
+            {
+                window.Show();
+                window.ResetContent();
+                window.AppendChunk("first");
+                window.ContentGrew += (_, _) => frame.Continue = false;
+                window.AppendChunk(" draft");
+                window.AppendChunk(" done");
+                timeout.Start();
+                System.Windows.Threading.Dispatcher.PushFrame(frame);
+                Assert.Equal("first draft done", window.DisplayText);
+            }
+            finally
+            {
+                timeout.Stop();
+                window.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void StreamingRendersFirstChunkImmediatelyAndFlushesWithoutCrossingRequests()
+    {
+        RunOnSta(() =>
+        {
+            var window = new BlockPopupWindow { ShowActivated = false, ShowInTaskbar = false };
+            try
+            {
+                window.ResetContent();
+                int updates = 0;
+                window.ContentGrew += (_, _) => updates++;
+                window.AppendChunk("首");
+                Assert.Equal("首", window.DisplayText);
+                window.AppendChunk("段");
+                window.AppendChunk("。");
+                Assert.Equal(1, updates);
+                Assert.Equal("首段。", window.FullText);
+                window.MarkStreamCompleted();
+                Assert.Equal("首段。", window.DisplayText);
+                Assert.Equal(2, updates);
+                window.ResetContent();
+                window.AppendChunk("old");
+                window.AppendChunk(" tail");
+                window.ResetContent();
+                window.AppendChunk("new");
+                window.MarkStreamCompleted();
+                Assert.Equal("new", window.DisplayText);
+            }
+            finally { window.Close(); }
+        });
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]

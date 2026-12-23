@@ -5,6 +5,36 @@ using QuickTranslate.Core.Translation;
 
 namespace QuickTranslate.Infrastructure.Translation;
 
+internal sealed class PromptCacheUsage
+{
+    public bool ExpectTrailer { get; set; }
+    public int PromptTokens { get; private set; }
+    public int CachedTokens { get; private set; }
+
+    public void Observe(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("usage", out var usage)
+            || usage.ValueKind != JsonValueKind.Object || !TryCount(usage, "prompt_tokens", out var total)
+            || total == 0) return;
+
+        int cached;
+        if (usage.TryGetProperty("prompt_tokens_details", out var details)
+            && details.ValueKind == JsonValueKind.Object && TryCount(details, "cached_tokens", out var count))
+            cached = count;
+        else if (!TryCount(usage, "prompt_cache_hit_tokens", out cached)) return;
+        if (cached > total) return;
+        PromptTokens = total;
+        CachedTokens = cached;
+    }
+
+    private static bool TryCount(JsonElement obj, string name, out int count)
+    {
+        count = 0;
+        return obj.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number
+            && value.TryGetInt32(out count) && count >= 0;
+    }
+}
+
 /// <summary>Bounded text-only chat-completions decoder. Untrusted payloads never enter errors.</summary>
 internal static class OpenAiChatResponseReader
 {
@@ -14,20 +44,23 @@ internal static class OpenAiChatResponseReader
     private readonly record struct Frame(string? Content, string? FinishReason);
 
     public static async IAsyncEnumerable<TranslationChunk> ReadAsync(HttpResponseMessage response,
-        [EnumeratorCancellation] CancellationToken ct)
+        [EnumeratorCancellation] CancellationToken ct, PromptCacheUsage? usage = null)
     {
         if (string.Equals(response.Content.Headers.ContentType?.MediaType, "text/event-stream", StringComparison.OrdinalIgnoreCase))
         {
             var full = new StringBuilder();
-            await foreach (var payload in ReadEventsAsync(response, ct).ConfigureAwait(false))
+            using var trailer = usage?.ExpectTrailer == true ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
+            await using var events = ReadEventsAsync(response, trailer?.Token ?? ct).GetAsyncEnumerator();
+            while (await events.MoveNextAsync().ConfigureAwait(false))
             {
+                var payload = events.Current;
                 ct.ThrowIfCancellationRequested();
                 if (payload.Trim() == "[DONE]")
                 {
                     yield return Final(full.ToString());
                     yield break;
                 }
-                var frame = Parse(payload, streaming: true);
+                var frame = Parse(payload, streaming: true, usage);
                 ValidateFinish(frame.FinishReason);
                 if (!string.IsNullOrEmpty(frame.Content))
                 {
@@ -37,7 +70,13 @@ internal static class OpenAiChatResponseReader
                 }
                 if (frame.FinishReason != null)
                 {
-                    yield return Final(full.ToString());
+                    var result = Final(full.ToString());
+                    if (trailer != null && usage is { PromptTokens: 0 })
+                    {
+                        await ReadOptionalUsageAsync(events, trailer, usage).ConfigureAwait(false);
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    yield return result;
                     yield break;
                 }
             }
@@ -53,10 +92,28 @@ internal static class OpenAiChatResponseReader
             if (buffer.Length + read > MaxJsonBytes) throw Invalid();
             buffer.Write(block, 0, read);
         }
-        var json = Parse(Encoding.UTF8.GetString(buffer.GetBuffer(), 0, checked((int)buffer.Length)), streaming: false);
+        var json = Parse(Encoding.UTF8.GetString(buffer.GetBuffer(), 0, checked((int)buffer.Length)), streaming: false, usage);
         ValidateFinish(json.FinishReason);
         var final = Final(json.Content);
         yield return final with { TextDelta = final.FullTranslation! };
+    }
+
+    // A complete translation must survive a missing or malformed diagnostics frame.
+    private static async Task ReadOptionalUsageAsync(IAsyncEnumerator<string> events,
+        CancellationTokenSource trailer, PromptCacheUsage usage)
+    {
+        trailer.CancelAfter(TimeSpan.FromMilliseconds(500));
+        try
+        {
+            if (!await events.MoveNextAsync().ConfigureAwait(false) || events.Current.Trim() == "[DONE]") return;
+            using var doc = JsonDocument.Parse(events.Current);
+            usage.Observe(doc.RootElement);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or HttpRequestException
+                                   or TranslationException or JsonException)
+        {
+            // The provider reports unavailable usage without logging the response.
+        }
     }
 
     private static TranslationChunk Final(string? text)
@@ -65,7 +122,7 @@ internal static class OpenAiChatResponseReader
         return new TranslationChunk("", true, text);
     }
 
-    private static Frame Parse(string payload, bool streaming)
+    private static Frame Parse(string payload, bool streaming, PromptCacheUsage? usage)
     {
         try
         {
@@ -74,6 +131,7 @@ internal static class OpenAiChatResponseReader
             if (root.ValueKind != JsonValueKind.Object) throw Invalid();
             if (root.TryGetProperty("error", out var error) && error.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
                 throw TranslationException.InvalidResponse("翻译服务返回错误");
+            usage?.Observe(root);
             if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array) throw Invalid();
             if (choices.GetArrayLength() == 0)
             {

@@ -44,15 +44,21 @@
 
 | 设置 | 字段 | 默认值与用途 |
 |------|------|--------------|
-| 翻译引擎 | `TranslationProvider` | `CustomOpenAi`；另保留 `QwenMt` |
 | API 地址 | `CustomLlmBaseUrl` | 基础地址或完整 `/chat/completions` 地址 |
-| 模型名称 | `CustomLlmModel` | 使用服务实际提供的模型 ID |
+| 模型名称 | `CustomLlmModel` | 可获取模型列表或手动输入模型 ID |
+| 推理强度 | `CustomLlmReasoningEffort` | 默认 `Default`，省略 `reasoning_effort` |
 | 需要 API Key | `CustomLlmRequireApiKey` | `true`；关闭后完全不发送 Authorization，即使之前保存过 Key |
 | 启用流式 | `CustomLlmUseStreaming` | `true`；可关闭以请求普通 JSON 回复 |
 | 发送 temperature | `CustomLlmSendTemperature` | `true`；关闭时从请求体省略该字段 |
 | API Key | `ApiKey` | Bearer 鉴权；仍使用 Windows DPAPI 存储 |
 
-新增三个开关默认均为 `true`，保持原配置的请求方式。设置保存采用同一份翻译配置快照，请求不会混用修改前后的 URL、模型、Key 与开关；配置版本和缓存身份也包含这三个开关。API Key 不进入缓存键或普通 JSON 设置文件。
+### 获取模型与推理强度
+
+- 点击 **获取模型** 时，应用使用当前地址和鉴权选项调用 [GET /models](https://developers.openai.com/api/reference/resources/models/methods/list)，读取 `data[].id`。例如 `https://example.com/v1/chat/completions` 对应 `https://example.com/v1/models`。保留地址前缀和路由参数。列表只在本次设置窗口中使用，获取失败仍可手填。
+- 服务默认不发送推理参数。**无** 明确发送 `none`，其他可选值为 `minimal`、`low`、`medium`、`high`、`xhigh`、`max`。并非每个模型都能用于对话或支持全部档位，详见 [Chat Completions 参数说明](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)。
+- 翻译质量默认 Balanced，旧版 Fast 自动按 Balanced 读取。两档文本翻译均按目标语言习惯表达，根据金融、加密货币、编程等语境选择术语，仅修正上下文能确认的 OCR 错误。Best 进一步调整句式和语气，复核数字、条件和否定关系。在线单词翻译分别最多给出 3 和 4 个释义。
+- 选择最低及以上推理档位时，应用会省略 `temperature`。切回服务默认或无推理后恢复原有温度开关。翻译质量仍控制提示词。修改推理强度后，旧档位的在线译文不会被复用。
+- **测试连接** 使用当前未保存的配置。保存后新翻译立即采用新配置。API Key 由 Windows DPAPI 按地址保护，不写入普通 JSON 或缓存键。
 
 ### 地址拼接示例
 
@@ -69,10 +75,20 @@
 
 本地 Ollama 示例：API 地址 `http://127.0.0.1:11434/v1`，模型填写本地实际已安装的模型 ID，关闭“需要 API Key”。[Ollama 官方说明](https://docs.ollama.com/api/authentication)指出本地 API 不需要鉴权；云端服务需使用对应鉴权设置。
 
+### 提示词缓存
+
+单词和段落各自使用稳定的规则前缀，语言与质量选项放在规则之后，原文只出现在最后一条用户消息。请求不使用随机 ID 或时间戳作为提示词的一部分。仅向 HTTPS 默认端口的 api.openai.com 发送分模式的 `prompt_cache_key`。模型门槛、缓存保留时间和路由由服务端决定，短文本可能完全不命中。参见 [OpenAI 提示词缓存说明](https://developers.openai.com/api/docs/guides/prompt-caching/)。
+
+打开调试日志后，在日志目录中搜索 `PromptCache`。只统计实际发出的翻译请求，排除本地词典、译文缓存和连接测试。日志不包含原文或密钥。
+
+- 请求命中率为 `hit=True` 的次数除以返回有效统计的请求数。输入 token 复用率为 `cached` 总和除以 `input` 总和。单次请求的 `percent` 只表示该次输入的复用比例。
+- `usage unavailable` 表示未获得有效数据，从上述两个分母中排除。若全部缺失，则无法估算命中率。
+- 官方 OpenAI 流式翻译仅在调试时请求 `stream_options.include_usage`，在正常结束帧后最多再等 500 毫秒读取用量。其他端点只读取 JSON 或结束帧及之前已有的统计，支持 `prompt_tokens_details.cached_tokens` 和 `prompt_cache_hit_tokens`。
+
 ### 响应与超时
 
 - 超时覆盖响应头和完整响应正文；连接返回响应头后挂起也会结束。用户取消与超时分开处理。
-- SSE 支持多行 `data:`、CR / LF / CRLF、注释心跳；遇到 `[DONE]` 或正常 `finish_reason` 后立即结束，无需等待服务器关闭连接。
+- SSE 支持多行 `data:`、CR / LF / CRLF、注释心跳；除上述调试统计外，遇到 `[DONE]` 或正常 `finish_reason` 后立即结束，无需等待服务器关闭连接。
 - 按响应的 Content-Type 选择 SSE 或 JSON；服务忽略 `stream` 而返回合法 JSON 时仍可解析。
 - 空回复、畸形响应、未正常结束的流、输出被截断或过滤，不作为成功译文写入缓存。
 - 响应有大小上限；HTTP 和解析错误只显示安全分类，不回显服务器的任意错误正文。
@@ -81,4 +97,4 @@
 
 ### 范围
 
-此适配器支持文本 `/chat/completions`、Bearer 或匿名鉴权；不是所有厂商协议的通用适配器。不提供任意自定义 Header、Azure 专用 `api-key` 头、Responses API、工具调用或多模态请求。`CustomLlmMaxContextLines` 目前仍未用于多轮上下文。`QwenMt` 保持非流式请求并复用安全的 HTTP / JSON 处理。
+此适配器支持文本 `/chat/completions`、Bearer 或匿名鉴权；不是所有厂商协议的通用适配器。不提供任意自定义 Header、Azure 专用 `api-key` 头、Responses API、工具调用或多模态请求。`CustomLlmMaxContextLines` 目前仍未用于多轮上下文。

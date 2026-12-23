@@ -52,6 +52,27 @@ public sealed class DictionaryCacheResilienceTests : IDisposable
         Field(writer, translation);
     }
 
+    [Fact]
+    public void PackedOffsetsRemainValidAfterReplacementAndPreserveFirstNormalizedEntry()
+    {
+        WritePacked(writer =>
+        {
+            Field(writer, " Test "); Field(writer, "tɛst"); Field(writer, "测试🌐");
+            Entry(writer, "TEST", "duplicate");
+            Entry(writer, "blank", "　\t");
+            Entry(writer, "other", "短语");
+        }, count: 4);
+        var dictionary = Dictionary();
+        Assert.Equal(2, dictionary.Count);
+        File.Delete(PackedPath);
+        Assert.True(dictionary.ContainsWord("(Test!)"));
+        Assert.True(dictionary.TryLookup("TEST", "zh", out var hit));
+        Assert.Equal("[tɛst]  测试🌐", hit.TargetText);
+        Assert.True(dictionary.TryLookup("other", "zh", out var other));
+        Assert.Equal("短语", other.TargetText);
+        Assert.False(dictionary.ContainsWord("blank"));
+    }
+
     [Theory]
     [InlineData("truncated")]
     [InlineData("oversized-phonetic")]

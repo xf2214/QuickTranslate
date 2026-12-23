@@ -33,7 +33,7 @@ public static class TranslationCacheKey
         {
             Text = (text ?? string.Empty).Trim().Normalize(NormalizationForm.FormC),
             Provider = providerName,
-            Kind = settings.Provider,
+            Kind = 0, // Preserve the original custom endpoint cache format.
             Quality = settings.Quality,
             BaseUrl = (settings.BaseUrl ?? string.Empty).Trim(),
             Model = (settings.Model ?? string.Empty).Trim(),
@@ -43,8 +43,11 @@ public static class TranslationCacheKey
             settings.UseStreaming,
             settings.SendTemperature
         });
-        // Word results now contain dictionary entries. Keep existing block translations reusable.
-        var version = mode == TranslationMode.Word ? "v5:" : "v4:";
+        // Preserve existing cache entries for default requests.
+        if (settings.ReasoningEffort != ReasoningEffort.Default)
+            payload += "|reasoning_effort=" + settings.ReasoningEffort;
+        // Refresh block translations for the new terminology and OCR rules.
+        var version = mode == TranslationMode.Word ? "v5:" : "v6:";
         return Build("auto", (targetLang ?? string.Empty).Trim().ToLowerInvariant(), mode,
             version + Sha256Hex(payload));
     }

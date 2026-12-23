@@ -32,7 +32,7 @@ public class RouterProviderIntegrationTests
         ITranslationCache cache,
         ITranslationProvider provider,
         ILocalDictionary? dict = null,
-        TranslationQuality quality = TranslationQuality.Fast)
+        TranslationQuality quality = TranslationQuality.Balanced)
     {
         dict ??= Substitute.For<ILocalDictionary>();
         dict.TryLookup(Arg.Any<string>(), Arg.Any<string>(), out Arg.Any<TranslationResult>()!)

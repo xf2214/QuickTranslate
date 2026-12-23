@@ -27,4 +27,8 @@ public interface ISelectedTextProbe
 {
     /// <summary>预算内探测光标处的选中文本；未命中/超时/异常一律返回 null。</summary>
     Task<SelectedTextProbeResult?> ProbeAsync(PhysicalPoint cursor, CancellationToken ct);
+
+    /// <summary>Only used when both OCR passes miss. Never overrides an existing selection.</summary>
+    Task<SelectedTextProbeResult?> ProbeWordAtPointAsync(PhysicalPoint cursor, CancellationToken ct)
+        => Task.FromResult<SelectedTextProbeResult?>(null);
 }

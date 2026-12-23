@@ -41,7 +41,7 @@ public partial class AboutWindow : Window
 
         // 模型与翻译引擎提示（与 docs/ocr-models-and-custom-llm.md / version.json 保持同步）
         OcrInfoLabel.Text = "本地 OCR 使用 PaddlePaddle 的 PP-OCRv6 Small 检测和识别模型。ONNX Runtime 支持 CPU 推理，也可启用 DirectML 硬件加速。字符字典含 18,708 个字符，识别模型共 18,710 类。安装可选方向分类模型后可判断文字是否倒置。";
-        TranslationInfoLabel.Text = "翻译：默认接入任意 OpenAI 兼容端点（SSE 流式，可在设置中切换 Base URL / Model / API Key）；也可切回内置 Qwen-MT 非流式提供者。Word 模式优先查本地 ECDICT。";
+        TranslationInfoLabel.Text = "翻译使用 OpenAI 兼容接口，可在设置中获取模型、调整推理强度和测试连接。单词模式优先查本地 ECDICT。";
         DictionaryInfoLabel.Text = "英译中时优先查询用户自定义词典，再查内置 ECDICT-lite。两者均未命中时可使用在线翻译。详见设置中的系统状态。";
 
         WebsiteButton.Click += OnWebsiteClick;

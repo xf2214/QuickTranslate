@@ -228,7 +228,9 @@ public static class StartupSplashCoordinator
             var settings = sp.GetService<IOptions<AppSettings>>()?.Value;
             if (settings != null)
             {
-                if (settings.IsCustomLlmConfigured && settings.IsApiKeyConfigured)
+                if (settings.PendingEndpointConfirmation)
+                    return "请在设置中确认翻译地址";
+                if (settings.IsCustomLlmConfigured && (!settings.CustomLlmRequireApiKey || settings.IsApiKeyConfigured))
                 {
                     var model = string.IsNullOrWhiteSpace(settings.CustomLlmModel) ? "OpenAI 兼容" : settings.CustomLlmModel;
                     return $"{model} · 已配置";

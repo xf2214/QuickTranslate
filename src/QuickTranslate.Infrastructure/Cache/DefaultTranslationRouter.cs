@@ -5,7 +5,6 @@ using QuickTranslate.Core.Abstractions;
 using QuickTranslate.Core.Cache;
 using QuickTranslate.Core.Options;
 using QuickTranslate.Core.Translation;
-using QuickTranslate.Infrastructure.Translation;
 
 namespace QuickTranslate.Infrastructure.Cache;
 
@@ -210,14 +209,9 @@ public class DefaultTranslationRouter : ITranslationRouter
         while (true)
         {
             var snapshot = settings.CaptureTranslationSettings();
-            var (providerName, cacheSettings) = _provider switch
-            {
-                TranslationProviderDispatcher dispatcher => dispatcher.CaptureCacheIdentity(snapshot),
-                QwenMtTranslationProvider qwen => qwen.CaptureCacheIdentity(snapshot),
-                _ => (_provider.Name, snapshot)
-            };
+            var providerName = _provider.Name;
             if (snapshot.Revision != settings.TranslationSettingsRevision) continue;
-            return new(TranslationCacheKey.BuildForRequest(text, targetLang, mode, cacheSettings, providerName),
+            return new(TranslationCacheKey.BuildForRequest(text, targetLang, mode, snapshot, providerName),
                 snapshot.Quality, snapshot.Revision, settings);
         }
     }

@@ -27,7 +27,7 @@ public class RouterL2CacheTests
     }
 
     private static IOptions<AppSettings> TestSettings =>
-        Options.Create(new AppSettings { TranslationQuality = TranslationQuality.Fast });
+        Options.Create(new AppSettings { TranslationQuality = TranslationQuality.Balanced });
 
     [Fact]
     public async Task Case1_L1AndDictionaryMiss_L2Hit_DoesNotCallProvider()

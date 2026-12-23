@@ -16,34 +16,30 @@ public class HotkeyCombo
 
 public enum TranslationQuality
 {
-    Fast = 0,
     Balanced = 1,
     Best = 2
 }
 
-/// <summary>
-/// 在线翻译提供方。CustomOpenAi = 任意 OpenAI 兼容 chat/completions 端点
-/// （自建 vLLM/Ollama/one-api 或任意云厂商）；QwenMt = 阿里 DashScope 专用协议。
-/// </summary>
-public enum TranslationProviderKind
+/// <summary>Default omits reasoning_effort. None explicitly requests no reasoning.</summary>
+public enum ReasoningEffort
 {
-    CustomOpenAi = 0,
-    QwenMt = 1
+    Default, None, Minimal, Low, Medium, High, XHigh, Max
 }
 
 public class AppSettings
 {
     private readonly object _translationSettingsLock = new();
     private long _translationSettingsRevision;
-    private TranslationQuality _translationQuality = TranslationQuality.Fast;
-    private TranslationProviderKind _translationProvider = TranslationProviderKind.CustomOpenAi;
+    private TranslationQuality _translationQuality = TranslationQuality.Balanced;
+    private bool _pendingEndpointConfirmation;
     private string _customLlmBaseUrl = "";
     private string _customLlmModel = "";
     private string? _resolvedApiKey;
-    private (TranslationProviderKind Provider, Uri Endpoint)? _resolvedApiKeyScope;
+    private Uri? _resolvedApiKeyScope;
     private bool _customLlmRequireApiKey = true;
     private bool _customLlmUseStreaming = true;
     private bool _customLlmSendTemperature = true;
+    private ReasoningEffort _customLlmReasoningEffort;
 
     // Runtime-only revision: detects settings changing away and back during async translation.
     [System.Text.Json.Serialization.JsonIgnore]
@@ -53,9 +49,10 @@ public class AppSettings
     }
 
     public readonly record struct TranslationSettingsSnapshot(
-        TranslationQuality Quality, TranslationProviderKind Provider,
+        TranslationQuality Quality, bool PendingEndpointConfirmation,
         string BaseUrl, string Model, bool HasCredentials, long Revision,
-        bool RequireApiKey = true, bool UseStreaming = true, bool SendTemperature = true);
+        bool RequireApiKey = true, bool UseStreaming = true, bool SendTemperature = true,
+        ReasoningEffort ReasoningEffort = ReasoningEffort.Default);
 
     /// <summary>One atomic runtime request view. Credentials are excluded from serialization and diagnostics.</summary>
     public sealed class TranslationRequestSettings
@@ -64,9 +61,9 @@ public class AppSettings
         [System.Text.Json.Serialization.JsonIgnore]
         public string? ApiKey { get; }
         [System.Text.Json.Serialization.JsonIgnore]
-        public (TranslationProviderKind Provider, Uri Endpoint)? ApiKeyScope { get; }
+        public Uri? ApiKeyScope { get; }
         internal TranslationRequestSettings(TranslationSettingsSnapshot settings, string? apiKey,
-            (TranslationProviderKind Provider, Uri Endpoint)? apiKeyScope)
+            Uri? apiKeyScope)
             => (Settings, ApiKey, ApiKeyScope) = (settings, apiKey, apiKeyScope);
         public override string ToString() => nameof(TranslationRequestSettings);
     }
@@ -80,9 +77,9 @@ public class AppSettings
     public TranslationSettingsSnapshot CaptureTranslationSettings()
     {
         lock (_translationSettingsLock)
-            return new(_translationQuality, _translationProvider, _customLlmBaseUrl, _customLlmModel,
+            return new(_translationQuality, _pendingEndpointConfirmation, _customLlmBaseUrl, _customLlmModel,
                 !string.IsNullOrWhiteSpace(_resolvedApiKey), _translationSettingsRevision,
-                _customLlmRequireApiKey, _customLlmUseStreaming, _customLlmSendTemperature);
+                _customLlmRequireApiKey, _customLlmUseStreaming, _customLlmSendTemperature, _customLlmReasoningEffort);
     }
 
     private void SetTranslationSetting<T>(ref T field, T value)
@@ -122,10 +119,12 @@ public class AppSettings
     public bool EnableDragSelection { get; set; } = false;
 
     // ===== 自定义大模型接入（OpenAI 兼容）=====
-    public TranslationProviderKind TranslationProvider
+    /// <summary>Do not activate an unused endpoint from a legacy configuration until settings are saved.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PendingEndpointConfirmation
     {
-        get { lock (_translationSettingsLock) return _translationProvider; }
-        set => SetTranslationSetting(ref _translationProvider, value);
+        get { lock (_translationSettingsLock) return _pendingEndpointConfirmation; }
+        set => SetTranslationSetting(ref _pendingEndpointConfirmation, value);
     }
 
     /// <summary>OpenAI 兼容服务基地址，如 https://api.openai.com/v1 或 http://127.0.0.1:11434/v1。</summary>
@@ -161,6 +160,12 @@ public class AppSettings
         set => SetTranslationSetting(ref _customLlmSendTemperature, value);
     }
 
+    public ReasoningEffort CustomLlmReasoningEffort
+    {
+        get { lock (_translationSettingsLock) return _customLlmReasoningEffort; }
+        set => SetTranslationSetting(ref _customLlmReasoningEffort, Enum.IsDefined(value) ? value : ReasoningEffort.Default);
+    }
+
     /// <summary>对话上下文最大条数（提示词之外保留的原文轮次），0 = 不带上下文。</summary>
     public int CustomLlmMaxContextLines { get; set; } = 0;
 
@@ -174,10 +179,7 @@ public class AppSettings
         set => SetResolvedApiKey(value, null);
     }
 
-    public void SetResolvedApiKey(string? apiKey, TranslationProviderKind provider, Uri? endpoint)
-        => SetResolvedApiKey(apiKey, endpoint is null ? null : (provider, endpoint));
-
-    private void SetResolvedApiKey(string? apiKey, (TranslationProviderKind Provider, Uri Endpoint)? scope)
+    public void SetResolvedApiKey(string? apiKey, Uri? scope)
     {
         lock (_translationSettingsLock)
         {
@@ -225,12 +227,13 @@ public class AppSettings
         lock (_translationSettingsLock)
         {
             TranslationQuality = snapshot.Quality;
-            TranslationProvider = snapshot.Provider;
+            PendingEndpointConfirmation = snapshot.PendingEndpointConfirmation;
             CustomLlmBaseUrl = snapshot.BaseUrl;
             CustomLlmModel = snapshot.Model;
             CustomLlmRequireApiKey = snapshot.RequireApiKey;
             CustomLlmUseStreaming = snapshot.UseStreaming;
             CustomLlmSendTemperature = snapshot.SendTemperature;
+            CustomLlmReasoningEffort = snapshot.ReasoningEffort;
             SetResolvedApiKey(request.ApiKey, request.ApiKeyScope);
         }
     }

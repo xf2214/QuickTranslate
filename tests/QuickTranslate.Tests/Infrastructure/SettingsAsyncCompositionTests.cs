@@ -155,15 +155,12 @@ public class SettingsAsyncCompositionTests : IDisposable
     {
         bool? useProxy = null;
         HttpClient? requestClient = null;
-        var qwenClients = 0;
         using var host = AppHost.Build(services =>
         {
             services.AddSingleton(new SettingsLoadState
             {
                 LoadTask = Task.FromResult(new AppSettings { DisableSystemProxy = disableSystemProxy })
             });
-            services.AddHttpClient(nameof(QwenMtTranslationProvider))
-                .ConfigureHttpClient(_ => qwenClients++);
             services.AddHttpClient<CustomOpenAiTranslationProvider>()
                 .ConfigureHttpClient(client => requestClient = client)
                 .ConfigurePrimaryHttpMessageHandler(sp =>
@@ -177,19 +174,18 @@ public class SettingsAsyncCompositionTests : IDisposable
         Assert.Null(useProxy);
         await host.StartAsync();
         _ = host.Services.GetRequiredService<ITranslationRouter>();
-        var dispatcher = host.Services.GetRequiredService<ITranslationProvider>();
-        _ = dispatcher.Name; // L1/词典命中也需要名称，但不应启动网络连接池。
+        var provider = host.Services.GetRequiredService<ITranslationProvider>();
+        _ = provider.Name; // L1/词典命中也需要名称，但不应启动网络连接池。
         Assert.Null(useProxy);
 
         var request = new TranslationRequest("word", null, "auto", "zh", TranslationMode.Word);
-        // 默认配置不完整，请求在发出 HTTP 前失败，但会通过实际分发器取得保存设置对应的客户端。
+        // 默认配置不完整，请求在发出 HTTP 前失败，但会通过实际翻译服务取得保存设置对应的客户端。
         var error = await Assert.ThrowsAsync<TranslationException>(async () =>
         {
-            await foreach (var _ in dispatcher.TranslateAsync(request, CancellationToken.None)) { }
+            await foreach (var _ in provider.TranslateAsync(request, CancellationToken.None)) { }
         });
         Assert.Equal(TranslationErrorCode.ConfigurationRequired, error.ErrorCode);
         Assert.Equal(!disableSystemProxy, useProxy);
-        Assert.Equal(0, qwenClients);
         Assert.NotNull(requestClient);
         Assert.Throws<ObjectDisposedException>(() => requestClient.CancelPendingRequests());
         await host.StopAsync();

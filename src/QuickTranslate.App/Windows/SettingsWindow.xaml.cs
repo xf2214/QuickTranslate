@@ -31,7 +31,9 @@ public partial class SettingsWindow : Window
     private readonly IAppDataProvider? _appDataProvider;
     private readonly AppSettings _appSettings;
     private bool _apiKeyCleared;
-    private (TranslationProviderKind Provider, string? Endpoint) _apiKeyEditorScope;
+    private string? _apiKeyEditorScope;
+    private CancellationTokenSource? _listRequest;
+    private CancellationTokenSource? _probeRequest;
 
     public SettingsWindow(
         ISettingsManager settingsManager,
@@ -56,12 +58,32 @@ public partial class SettingsWindow : Window
         _appSettings = appSettingsOptions.Value;
 
         Loaded += OnLoaded;
+        SourceInitialized += (_, _) => FitCurrentMonitor();
+        DpiChanged += (_, _) => Dispatcher.InvokeAsync(FitCurrentMonitor);
         // 最小化时直接隐藏窗口（ShowInTaskbar=False 的最小化会缩成桌面左下角的三按钮小窗，体验差）
         StateChanged += OnWindowStateChanged;
         CancelButton.Click += (s, e) => Close();
         SaveButton.Click += OnSaveClicked;
         ClearApiKeyButton.Click += OnClearApiKeyClicked;
-        CustomLlmBaseUrlBox.TextChanged += (_, _) => RefreshApiKeyEditor();
+        CustomLlmBaseUrlBox.TextChanged += (_, _) => { InvalidateModels(); RefreshApiKeyEditor(); };
+        ApiKeyBox.PasswordChanged += OnApiKeyEdited;
+        CustomLlmRequireApiKeyCheckBox.Checked += (_, _) => { InvalidateModels(); UpdateApiKeyBadge(); };
+        CustomLlmRequireApiKeyCheckBox.Unchecked += (_, _) => { InvalidateModels(); UpdateApiKeyBadge(); };
+        FetchModelsButton.Click += OnFetchModelsClicked;
+        CustomLlmModelBox.AddHandler(SWC.Primitives.TextBoxBase.TextChangedEvent,
+            new SWC.TextChangedEventHandler((_, _) => InvalidateProbe()), true);
+        ReasoningBox.SelectionChanged += (_, _) =>
+        {
+            bool allowTemperature = SelectedEffort is ReasoningEffort.Default or ReasoningEffort.None;
+            CustomLlmSendTemperatureCheckBox.Visibility = allowTemperature ? Visibility.Visible : Visibility.Collapsed;
+            TemperatureHint.Visibility = allowTemperature ? Visibility.Collapsed : Visibility.Visible;
+            InvalidateProbe();
+        };
+        QualityBalanced.Checked += (_, _) => InvalidateProbe();
+        QualityBest.Checked += (_, _) => InvalidateProbe();
+        CustomLlmUseStreamingCheckBox.Click += (_, _) => InvalidateProbe();
+        CustomLlmSendTemperatureCheckBox.Click += (_, _) => InvalidateProbe();
+        Closed += (_, _) => { _listRequest?.Cancel(); _probeRequest?.Cancel(); };
         RestoreDefaultsButton.Click += OnRestoreDefaultsClicked;
         TestModelButton.Click += OnTestModelClicked;
         CleanCacheButton.Click += OnCleanCacheClicked;
@@ -85,18 +107,96 @@ public partial class SettingsWindow : Window
         };
     }
 
+    private void FitCurrentMonitor()
+    {
+        var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        if (handle == IntPtr.Zero) return;
+        var area = System.Windows.Forms.Screen.FromHandle(handle).WorkingArea;
+        var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(this);
+        FitWorkArea(area.Width / dpi.DpiScaleX, area.Height / dpi.DpiScaleY);
+    }
+
+    internal void FitWorkArea(double width, double height)
+    {
+        const double margin = 24;
+        MaxWidth = Math.Max(1, width - margin);
+        MaxHeight = Math.Max(1, height - margin);
+    }
+
+    private Rect? _restoreBounds;
+    private SWC.Button? _requestedLink;
+
+    private void OnHideClicked(object sender, RoutedEventArgs e) => Hide();
+
+    private void OnZoomClicked(object sender, RoutedEventArgs e)
+    {
+        if (_restoreBounds is { } bounds)
+        {
+            Left = bounds.Left;
+            Top = bounds.Top;
+            Width = bounds.Width;
+            Height = bounds.Height;
+            _restoreBounds = null;
+            ZoomButton.Content = "\uE922";
+            return;
+        }
+
+        FitCurrentMonitor();
+        ZoomButton.Content = "\uE923";
+        _restoreBounds = new Rect(Left, Top, Width, Height);
+        var area = System.Windows.Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle).WorkingArea;
+        var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(this);
+        Width = Math.Min(900, MaxWidth);
+        Height = MaxHeight;
+        Left = (area.Left + area.Width / 2.0) / dpi.DpiScaleX - Width / 2;
+        Top = (area.Top + area.Height / 2.0) / dpi.DpiScaleY - Height / 2;
+    }
+
+    private double SectionOffset(SWC.Button link) => link == ServiceLink ? 0 :
+        ((FrameworkElement)FindName((string)link.Tag)).TranslatePoint(new System.Windows.Point(), Sections).Y;
+
+    private void OnSectionClick(object sender, RoutedEventArgs e)
+    {
+        var link = (SWC.Button)sender;
+        _requestedLink = link;
+        ContentScroll.ScrollToVerticalOffset(SectionOffset(link));
+        SelectLink(link);
+    }
+
+    private void OnContentScrolled(object sender, SWC.ScrollChangedEventArgs e)
+    {
+        if (e.OriginalSource != ContentScroll) return;
+        // Several sections can share the last viewport. Keep the requested segment selected there.
+        if (_requestedLink is { } requested &&
+            Math.Abs(Math.Min(SectionOffset(requested), ContentScroll.ScrollableHeight) - e.VerticalOffset) < 1)
+            return;
+
+        _requestedLink = null;
+        var active = ServiceLink;
+        foreach (SWC.Button link in Navigation.Children)
+            if (SectionOffset(link) <= e.VerticalOffset + 1) active = link;
+        if (ContentScroll.ScrollableHeight > 0 && e.VerticalOffset >= ContentScroll.ScrollableHeight - 1)
+            active = CacheLink;
+        SelectLink(active);
+    }
+
+    private void SelectLink(SWC.Button active)
+    {
+        foreach (SWC.Button link in Navigation.Children)
+            link.Background = link == active ? System.Windows.Media.Brushes.White : System.Windows.Media.Brushes.Transparent;
+    }
+
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         _ = RefreshCacheUsageAsync();
 
-        // 翻译引擎 + 自定义大模型
-        SelectComboBoxItemByTag(TranslationProviderBox, _appSettings.TranslationProvider.ToString());
+        SelectComboBoxItemByTag(ReasoningBox, _appSettings.CustomLlmReasoningEffort.ToString());
         CustomLlmBaseUrlBox.Text = _appSettings.CustomLlmBaseUrl ?? string.Empty;
         CustomLlmModelBox.Text = _appSettings.CustomLlmModel ?? string.Empty;
         CustomLlmRequireApiKeyCheckBox.IsChecked = _appSettings.CustomLlmRequireApiKey;
         CustomLlmUseStreamingCheckBox.IsChecked = _appSettings.CustomLlmUseStreaming;
         CustomLlmSendTemperatureCheckBox.IsChecked = _appSettings.CustomLlmSendTemperature;
-        UpdateCustomLlmPanelVisibility();
+        EndpointNotice.Visibility = _appSettings.PendingEndpointConfirmation ? Visibility.Visible : Visibility.Collapsed;
 
         ApiKeyBox.Password = string.Empty;
         _apiKeyCleared = false;
@@ -191,26 +291,12 @@ public partial class SettingsWindow : Window
 
     private void SetQualityRadio(TranslationQuality q)
     {
-        switch (q)
-        {
-            case TranslationQuality.Fast:
-                QualityFast.IsChecked = true;
-                break;
-            case TranslationQuality.Balanced:
-                QualityBalanced.IsChecked = true;
-                break;
-            case TranslationQuality.Best:
-                QualityBest.IsChecked = true;
-                break;
-        }
+        if (q == TranslationQuality.Best) QualityBest.IsChecked = true;
+        else QualityBalanced.IsChecked = true;
     }
 
-    private TranslationQuality GetQualityFromRadio()
-    {
-        if (QualityBest.IsChecked == true) return TranslationQuality.Best;
-        if (QualityBalanced.IsChecked == true) return TranslationQuality.Balanced;
-        return TranslationQuality.Fast;
-    }
+    private TranslationQuality GetQualityFromRadio() =>
+        QualityBest.IsChecked == true ? TranslationQuality.Best : TranslationQuality.Balanced;
 
     private static void SelectComboBoxItemByTag(SWC.ComboBox combo, string? tag)
     {
@@ -225,20 +311,18 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private void UpdateApiKeyBadge(bool configured)
+    private bool _hasSavedKey;
+
+    private void UpdateApiKeyBadge()
     {
-        if (configured)
-        {
-            ApiKeyStatusBadge.Background = (System.Windows.Media.Brush)FindResource("SuccessBg");
-            ApiKeyStatusText.Text = "已配置";
-            ApiKeyStatusText.Foreground = (System.Windows.Media.Brush)FindResource("Success");
-        }
-        else
-        {
-            ApiKeyStatusBadge.Background = (System.Windows.Media.Brush)FindResource("WarningBg");
-            ApiKeyStatusText.Text = "未填";
-            ApiKeyStatusText.Foreground = (System.Windows.Media.Brush)FindResource("Warning");
-        }
+        using var password = ApiKeyBox.SecurePassword;
+        var (label, color, background) = _apiKeyCleared ? ("待清除", "Warning", "WarningBg")
+            : CustomLlmRequireApiKeyCheckBox.IsChecked != true ? ("未启用", "TextSecondary", "BgAccent")
+            : password.Length > 0 ? ("待保存", "Brand600", "Brand50")
+            : _hasSavedKey ? ("已配置", "Success", "SuccessBg") : ("未填", "Warning", "WarningBg");
+        ApiKeyStatusText.Text = label;
+        ApiKeyStatusText.Foreground = (System.Windows.Media.Brush)FindResource(color);
+        ApiKeyStatusBadge.Background = (System.Windows.Media.Brush)FindResource(background);
     }
 
     private void RefreshSystemStatus()
@@ -273,58 +357,36 @@ public partial class SettingsWindow : Window
 
     }
 
+    private void OnApiKeyEdited(object sender, RoutedEventArgs e)
+    {
+        _apiKeyCleared = false;
+        InvalidateModels();
+        UpdateApiKeyBadge();
+    }
+
     private void OnClearApiKeyClicked(object sender, RoutedEventArgs e)
     {
         ApiKeyBox.Password = string.Empty;
         _apiKeyCleared = true;
-        UpdateApiKeyBadge(false);
-    }
-
-    private void OnTranslationProviderChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
-    {
-        // ComboBox 在 InitializeComponent/初始SelectedItem 绑定阶段就会触发；此时面板可能尚未就绪
-        if (CustomLlmPanel != null)
-        {
-            UpdateCustomLlmPanelVisibility();
-        }
-        RefreshApiKeyEditor();
+        InvalidateModels();
+        UpdateApiKeyBadge();
     }
 
     private void RefreshApiKeyEditor()
     {
         if (!IsLoaded) return;
-        var provider = GetProviderKindFromCombo();
         string? endpoint = null;
-        if (provider == TranslationProviderKind.CustomOpenAi)
-        {
-            try { endpoint = ChatCompletionsEndpoint.ForRequest(CustomLlmBaseUrlBox.Text, authenticated: true).AbsoluteUri; }
-            catch (TranslationException) { }
-        }
+        try { endpoint = ChatCompletionsEndpoint.ForRequest(CustomLlmBaseUrlBox.Text, authenticated: true).AbsoluteUri; }
+        catch (TranslationException) { /* Partial addresses do not have a saved key. */ }
 
-        if (_apiKeyEditorScope != (provider, endpoint))
+        if (_apiKeyEditorScope != endpoint)
         {
-            _apiKeyEditorScope = (provider, endpoint);
+            _apiKeyEditorScope = endpoint;
             _apiKeyCleared = false;
             ApiKeyBox.Password = string.Empty;
         }
-        UpdateApiKeyBadge(!_apiKeyCleared && _settingsManager.GetApiKey(provider, endpoint) is not null);
-    }
-
-    private void UpdateCustomLlmPanelVisibility()
-    {
-        var item = TranslationProviderBox.SelectedItem as SWC.ComboBoxItem;
-        var tag = item?.Tag?.ToString();
-        CustomLlmPanel.Visibility = tag == "QwenMt"
-            ? Visibility.Collapsed
-            : Visibility.Visible;
-    }
-
-    private TranslationProviderKind GetProviderKindFromCombo()
-    {
-        var item = TranslationProviderBox.SelectedItem as SWC.ComboBoxItem;
-        return item?.Tag?.ToString() == "QwenMt"
-            ? TranslationProviderKind.QwenMt
-            : TranslationProviderKind.CustomOpenAi;
+        _hasSavedKey = endpoint != null && _settingsManager.GetApiKey(endpoint) is not null;
+        UpdateApiKeyBadge();
     }
 
     private void OnRestoreDefaultsClicked(object sender, RoutedEventArgs e)
@@ -349,13 +411,13 @@ public partial class SettingsWindow : Window
         BlockHotkeyRecorder.OtherHotkey = defWord;
 
         SelectComboBoxItemByTag(TargetLanguageBox, defaults.TargetLanguage);
-        SelectComboBoxItemByTag(TranslationProviderBox, defaults.TranslationProvider.ToString());
+        SelectComboBoxItemByTag(ReasoningBox, defaults.CustomLlmReasoningEffort.ToString());
         CustomLlmBaseUrlBox.Text = defaults.CustomLlmBaseUrl;
         CustomLlmModelBox.Text = defaults.CustomLlmModel;
         CustomLlmRequireApiKeyCheckBox.IsChecked = defaults.CustomLlmRequireApiKey;
         CustomLlmUseStreamingCheckBox.IsChecked = defaults.CustomLlmUseStreaming;
         CustomLlmSendTemperatureCheckBox.IsChecked = defaults.CustomLlmSendTemperature;
-        UpdateCustomLlmPanelVisibility();
+        InvalidateModels();
         SetQualityRadio(defaults.TranslationQuality);
         StartOnBootBox.IsChecked = defaults.StartWithWindows;
         CloseOutsideBox.IsChecked = defaults.CloseOnOutsideClick;
@@ -378,6 +440,7 @@ public partial class SettingsWindow : Window
             HideError();
             return;
         }
+        HideToast();
         ErrorLabel.Text = msg;
         ErrorBorder.Visibility = Visibility.Visible;
     }
@@ -445,31 +508,29 @@ public partial class SettingsWindow : Window
         if (!validation.IsSuccess)
         {
             ShowError(validation.ErrorMessage ?? "验证失败");
+            HotkeySection.BringIntoView();
             return;
         }
 
-        var providerKind = GetProviderKindFromCombo();
         var endpoint = CustomLlmBaseUrlBox.Text.Trim();
         var model = CustomLlmModelBox.Text.Trim();
         var customLlmValidation = SettingsValidator.ValidateCustomLlm(endpoint, model, allowEmpty: true);
         if (!customLlmValidation.IsSuccess)
         {
-            if (providerKind == TranslationProviderKind.CustomOpenAi)
-            {
-                ShowError(customLlmValidation.ErrorMessage ?? "自定义大模型配置无效");
-                return;
-            }
-            // Switching away can leave a half-edited field on the hidden panel.
-            endpoint = _appSettings.CustomLlmBaseUrl ?? string.Empty;
-            model = _appSettings.CustomLlmModel ?? string.Empty;
+            ShowError(customLlmValidation.ErrorMessage ?? "自定义大模型配置无效");
+            FrameworkElement field = endpoint.Length > 0 && model.Length == 0 ? CustomLlmModelBox : CustomLlmBaseUrlBox;
+            field.BringIntoView();
+            field.Focus();
+            return;
         }
 
-        SaveButton.IsEnabled = false;
+        SaveButton.IsEnabled = Sections.IsEnabled = RestoreDefaultsButton.IsEnabled = false;
+        SaveButton.Content = "保存中…";
         try
         {
-            bool requiresKey = providerKind == TranslationProviderKind.QwenMt || CustomLlmRequireApiKeyCheckBox.IsChecked == true;
-            var typedKey = ChatCompletionsEndpoint.NormalizeApiKey(ApiKeyBox.Password);
-            if (providerKind == TranslationProviderKind.CustomOpenAi && (endpoint.Length != 0 || typedKey.Length != 0))
+            bool requiresKey = CustomLlmRequireApiKeyCheckBox.IsChecked == true;
+            var typedKey = requiresKey ? ChatCompletionsEndpoint.NormalizeApiKey(ApiKeyBox.Password) : string.Empty;
+            if (endpoint.Length != 0 || typedKey.Length != 0)
                 _ = ChatCompletionsEndpoint.ForRequest(endpoint, authenticated: requiresKey);
 
             var targetLangItem = TargetLanguageBox.SelectedItem as SWC.ComboBoxItem;
@@ -491,7 +552,7 @@ public partial class SettingsWindow : Window
                 EnableDragSelection = EnableDragSelectionBox.IsChecked == true,
                 UseHardwareAcceleration = newHardware,
                 DisableSystemProxy = newProxy,
-                TranslationProvider = providerKind,
+                CustomLlmReasoningEffort = SelectedEffort,
                 CustomLlmBaseUrl = endpoint,
                 CustomLlmModel = model,
                 CustomLlmRequireApiKey = CustomLlmRequireApiKeyCheckBox.IsChecked == true,
@@ -517,7 +578,11 @@ public partial class SettingsWindow : Window
 
             // 更新 API Key 徽章、系统状态
             _apiKeyCleared = false;
-            ApiKeyBox.Password = string.Empty;
+            // Clearing the editor after persisting the same key must not discard the fetched list.
+            ApiKeyBox.PasswordChanged -= OnApiKeyEdited;
+            try { ApiKeyBox.Clear(); }
+            finally { ApiKeyBox.PasswordChanged += OnApiKeyEdited; }
+            EndpointNotice.Visibility = Visibility.Collapsed;
             RefreshApiKeyEditor();
             RefreshSystemStatus();
 
@@ -556,23 +621,23 @@ public partial class SettingsWindow : Window
         }
         finally
         {
-            SaveButton.IsEnabled = true;
+            SaveButton.Content = "保存设置";
+            SaveButton.IsEnabled = Sections.IsEnabled = RestoreDefaultsButton.IsEnabled = true;
         }
     }
 
     private async Task PersistSettingsAsync(AppSettings settings, bool changeKey, string? newKey)
     {
-        var provider = settings.TranslationProvider;
         var endpoint = settings.CustomLlmBaseUrl;
-        var previousKey = changeKey ? _settingsManager.GetApiKey(provider, endpoint) : null;
-        if (changeKey) _settingsManager.SetApiKey(provider, endpoint, newKey);
+        var previousKey = changeKey ? _settingsManager.GetApiKey(endpoint) : null;
+        if (changeKey) _settingsManager.SetApiKey(endpoint, newKey);
         try
         {
             await _settingsManager.SaveAsync(settings);
         }
         catch (Exception saveError) when (changeKey)
         {
-            try { _settingsManager.SetApiKey(provider, endpoint, previousKey); }
+            try { _settingsManager.SetApiKey(endpoint, previousKey); }
             catch (Exception restoreError)
             {
                 throw new InvalidOperationException("设置写入失败，原 API Key 未能恢复，请重新配置。",
@@ -582,7 +647,82 @@ public partial class SettingsWindow : Window
         }
     }
 
-    // ===== 模型连通性测试 =====
+    private ReasoningEffort SelectedEffort =>
+        Enum.TryParse<ReasoningEffort>((ReasoningBox.SelectedItem as SWC.ComboBoxItem)?.Tag?.ToString(), out var effort)
+            ? effort : ReasoningEffort.Default;
+
+    private void InvalidateProbe()
+    {
+        _probeRequest?.Cancel();
+        SetModelTestStatus("用当前设置发送一次测试请求，验证模型是否可用。", "");
+    }
+
+    private void InvalidateModels()
+    {
+        _listRequest?.Cancel();
+        InvalidateProbe();
+        SetModels(null);
+        ModelListStatus.Text = "可手动输入模型 ID，或获取列表后选择。";
+    }
+
+    private void SetModels(IReadOnlyList<string>? models)
+    {
+        // Changing ItemsSource can clear a selected model, including a manually entered ID.
+        var current = CustomLlmModelBox.Text;
+        CustomLlmModelBox.IsDropDownOpen = false;
+        CustomLlmModelBox.ItemsSource = models;
+        CustomLlmModelBox.Text = current;
+    }
+
+    private async void OnFetchModelsClicked(object sender, RoutedEventArgs e)
+    {
+        using var cts = new CancellationTokenSource();
+        _listRequest = cts;
+        FetchModelsButton.IsEnabled = false;
+        ModelListStatus.Text = "正在获取模型…";
+        try
+        {
+            using var scope = ModelTestScopes?.CreateScope();
+            var provider = _modelTester ?? scope?.ServiceProvider.GetRequiredService<CustomOpenAiTranslationProvider>();
+            if (provider == null)
+            {
+                ModelListStatus.Text = "模型服务不可用，可手动输入模型 ID。";
+                return;
+            }
+            var url = CustomLlmBaseUrlBox.Text.Trim();
+            var models = await provider.ListModelsAsync(url, ResolveApiKeyForTest(url),
+                CustomLlmRequireApiKeyCheckBox.IsChecked == true, cts.Token);
+            if (cts.IsCancellationRequested) return;
+            SetModels(models);
+            ModelListStatus.Text = models.Count == 0 ? "没有可选模型，可手动输入模型 ID。"
+                : $"已获取 {models.Count} 个模型，请选择支持对话的模型并测试连接。";
+            if (models.Count > 0 && IsActive && !CustomLlmModelBox.IsKeyboardFocusWithin)
+                CustomLlmModelBox.IsDropDownOpen = true;
+        }
+        catch (TranslationException ex)
+        {
+            if (cts.IsCancellationRequested) return;
+            ModelListStatus.Text = ex.ErrorCode switch
+            {
+                TranslationErrorCode.ConfigurationRequired => ex.Message,
+                TranslationErrorCode.AuthFailed => "无权获取模型，请检查 API Key 或手动输入模型 ID。",
+                TranslationErrorCode.Throttled => "请求过于频繁，请稍后重试。",
+                TranslationErrorCode.Timeout => "获取模型超时，请检查网络后重试。",
+                TranslationErrorCode.NetworkUnavailable => "无法连接服务，请检查 API 地址和网络。",
+                _ => "无法读取 /models 列表，可手动输入模型 ID。"
+            };
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            if (!cts.IsCancellationRequested) ModelListStatus.Text = "获取模型失败，可手动输入模型 ID。";
+        }
+        finally
+        {
+            _listRequest = null;
+            FetchModelsButton.IsEnabled = true;
+        }
+    }
 
     /// <summary>
     /// 测试优先使用当前输入；已保存的密钥仅能用于同一服务和端点。
@@ -592,7 +732,7 @@ public partial class SettingsWindow : Window
         if (CustomLlmRequireApiKeyCheckBox.IsChecked != true) return string.Empty;
         var typedKey = ChatCompletionsEndpoint.NormalizeApiKey(ApiKeyBox.Password);
         if (typedKey.Length != 0) return typedKey;
-        return _apiKeyCleared ? string.Empty : _settingsManager.GetApiKey(TranslationProviderKind.CustomOpenAi, endpoint) ?? string.Empty;
+        return _apiKeyCleared ? string.Empty : _settingsManager.GetApiKey(endpoint) ?? string.Empty;
     }
 
     private void SetModelTestStatus(string text, string state)
@@ -613,6 +753,8 @@ public partial class SettingsWindow : Window
         var model = CustomLlmModelBox.Text.Trim();
         var apiKey = ResolveApiKeyForTest(baseUrl);
 
+        using var cts = new CancellationTokenSource();
+        _probeRequest = cts;
         TestModelButton.IsEnabled = false;
         SetModelTestStatus("正在测试…", "testing");
 
@@ -625,12 +767,16 @@ public partial class SettingsWindow : Window
                 SetModelTestStatus("测试组件不可用", "fail");
                 return;
             }
-            using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(40));
-            var result = await tester.TestConnectionAsync(baseUrl, model, apiKey,
-                CustomLlmRequireApiKeyCheckBox.IsChecked == true,
-                CustomLlmUseStreamingCheckBox.IsChecked == true,
-                CustomLlmSendTemperatureCheckBox.IsChecked == true, cts.Token);
-
+            var options = _appSettings.CaptureTranslationSettings() with
+            {
+                Quality = GetQualityFromRadio(),
+                RequireApiKey = CustomLlmRequireApiKeyCheckBox.IsChecked == true,
+                UseStreaming = CustomLlmUseStreamingCheckBox.IsChecked == true,
+                SendTemperature = CustomLlmSendTemperatureCheckBox.IsChecked == true,
+                ReasoningEffort = SelectedEffort
+            };
+            var result = await tester.TestConnectionAsync(baseUrl, model, apiKey, options, cts.Token);
+            if (cts.IsCancellationRequested) return;
             if (result.Success)
             {
                 SetModelTestStatus($"✔ 模型可用（延迟 {(int)result.Latency!.Value.TotalMilliseconds} ms）", "ok");
@@ -642,10 +788,11 @@ public partial class SettingsWindow : Window
         }
         catch (Exception)
         {
-            SetModelTestStatus("✖ 测试失败，请检查服务配置", "fail");
+            if (!cts.IsCancellationRequested) SetModelTestStatus("✖ 测试失败，请检查服务配置", "fail");
         }
         finally
         {
+            _probeRequest = null;
             TestModelButton.IsEnabled = true;
         }
     }

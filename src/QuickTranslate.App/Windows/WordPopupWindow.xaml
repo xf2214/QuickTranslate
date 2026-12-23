@@ -18,19 +18,7 @@
     <Window.Resources>
         <ResourceDictionary Source="/QuickTranslate.App;component/Themes/Generic.xaml"/>
     </Window.Resources>
-    <Border x:Name="RootBorder"
-            Background="White"
-            BorderBrush="{StaticResource PopupBorder}"
-            BorderThickness="1"
-            CornerRadius="12"
-            Margin="2,1,2,4"
-            Padding="14,11"
-            SnapsToDevicePixels="True"
-            UseLayoutRounding="True"
-            TextElement.FontFamily="Segoe UI, Microsoft YaHei UI">
-        <Border.Effect>
-            <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.16" Color="#14233B"/>
-        </Border.Effect>
+    <Border x:Name="RootBorder" Style="{StaticResource TranslationCard}">
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
@@ -44,7 +32,7 @@
                        Foreground="{StaticResource PopupText}"
                        TextWrapping="Wrap"
                        TextTrimming="CharacterEllipsis"
-                       Margin="0,0,0,6"
+                       Margin="0,0,0,8"
                        MaxHeight="76"/>
 
             <ScrollViewer Grid.Row="1"
@@ -70,9 +58,9 @@
                                     </Grid.ColumnDefinitions>
                                     <Border x:Name="TagBadge"
                                             Background="{StaticResource PopupAccentSurface}"
-                                            CornerRadius="5"
+                                            CornerRadius="7"
                                             Margin="0,1,8,0"
-                                            Padding="6,1"
+                                            Padding="7,1"
                                             HorizontalAlignment="Left"
                                             VerticalAlignment="Top">
                                         <TextBlock x:Name="TagText"
@@ -110,11 +98,7 @@
                 </Grid>
             </ScrollViewer>
 
-            <Border Grid.Row="2"
-                    BorderBrush="{StaticResource PopupBorder}"
-                    BorderThickness="0,1,0,0"
-                    Margin="0,7,0,0"
-                    Padding="0,8,0,0">
+            <Border Grid.Row="2" Style="{StaticResource TranslationToolbar}">
                 <DockPanel LastChildFill="False">
                     <StackPanel x:Name="MetaRow"
                                 DockPanel.Dock="Left"
@@ -130,24 +114,23 @@
                                    VerticalAlignment="Center"/>
                     </StackPanel>
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <Button x:Name="SpeakButton"
+                        <Button x:Name="SpeakButton" Tag="&#xE767;"
                                 Content="朗读"
                                 AutomationProperties.Name="朗读"
                                 ToolTip="朗读"
-                                Style="{StaticResource PopupActionButton}"
+                                Style="{StaticResource TranslationAction}"
                                 Margin="6,0,0,0"
                                 Visibility="Collapsed"/>
-                        <Button x:Name="CopyButton"
+                        <Button x:Name="CopyButton" Tag="&#xE8C8;"
                                 Content="复制"
                                 AutomationProperties.Name="复制译文"
                                 ToolTip="复制译文"
                                 Style="{StaticResource PopupCopyButton}"
                                 Margin="6,0,0,0"/>
                         <Button x:Name="DismissButton"
-                                Content="关闭"
                                 AutomationProperties.Name="关闭"
                                 ToolTip="关闭"
-                                Style="{StaticResource PopupDismissButton}"
+                                Style="{StaticResource TranslationClose}"
                                 Margin="6,0,0,0"/>
                     </StackPanel>
                 </DockPanel>

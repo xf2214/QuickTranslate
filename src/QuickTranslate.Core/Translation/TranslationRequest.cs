@@ -15,4 +15,4 @@ public record TranslationRequest(
     string TargetLanguage,
     TranslationMode Mode,
     Guid OperationId = default,
-    TranslationQuality Quality = TranslationQuality.Fast);
+    TranslationQuality Quality = TranslationQuality.Balanced);

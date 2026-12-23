@@ -47,11 +47,11 @@ public class WordInteractionForceCpuTests
     }
 
     [Fact]
-    public void WordCoordinator_RetryRecognize_AlsoForceCpu()
+    public async Task WordCoordinator_RetryRecognize_AlsoForceCpu()
     {
         var coord = CoordinatorTestHelpers.CreateCoordinator(
             out _, out var broker, out var cursor, out var monitors,
-            out var capture, out var ocr, out var selector, out _, out var translator, out _);
+            out var capture, out var ocr, out var selector, out _, out var translator, out var popup);
         monitors.Primary = monitors.Primary with { DpiX = 192, DpiY = 192 };
         cursor.CursorPos = new PhysicalPoint(450, 350);
         // The first word touches a screenshot edge with more pixels available on the monitor.
@@ -69,7 +69,9 @@ public class WordInteractionForceCpuTests
         try
         {
             broker.RaiseHotkeyFired(HotkeyEventType.Word);
+            await popup.Displayed.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
+            Assert.Single(popup.ShowCalls);
             Assert.Equal(new[] { true, true }, ocr.ForceCpuCalls);
             Assert.All(ocr.RecognizeHolderChoices, ep => Assert.Equal("CPU", ep));
         }

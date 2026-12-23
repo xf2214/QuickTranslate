@@ -20,7 +20,7 @@ public class SettingsDefaultsTests
         Assert.Equal(KeyboardKey.D2, settings.BlockHotkey.Key);
 
         Assert.Equal("zh-CN", settings.TargetLanguage);
-        Assert.Equal(TranslationQuality.Fast, settings.TranslationQuality);
+        Assert.Equal(TranslationQuality.Balanced, settings.TranslationQuality);
         Assert.False(settings.StartWithWindows);
         Assert.True(settings.CloseOnOutsideClick);
         Assert.False(settings.DebugLogging);
@@ -51,7 +51,7 @@ public class SettingsDefaultsTests
         var sourceSettings = new AppSettings
         {
             TargetLanguage = "en-US",
-            TranslationQuality = TranslationQuality.Fast,
+            TranslationQuality = TranslationQuality.Balanced,
             StartWithWindows = true,
             DebugLogging = true
         };
@@ -71,7 +71,7 @@ public class SettingsDefaultsTests
         configure.Configure(target);
 
         Assert.Equal("en-US", target.TargetLanguage);
-        Assert.Equal(TranslationQuality.Fast, target.TranslationQuality);
+        Assert.Equal(TranslationQuality.Balanced, target.TranslationQuality);
         Assert.True(target.StartWithWindows);
         Assert.True(target.DebugLogging);
     }

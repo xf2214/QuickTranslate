@@ -10,6 +10,12 @@ public static class Program
 {
     public static int Main(string[] args)
     {
+        if (args is ["parity"])
+        {
+            OcrParity.RunAsync(FindRepoRoot()).GetAwaiter().GetResult();
+            return 0;
+        }
+
         string mode = "run";
         if (args.Length > 0)
         {

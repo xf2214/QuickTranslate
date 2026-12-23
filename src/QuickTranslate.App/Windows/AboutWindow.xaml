@@ -16,7 +16,7 @@
         <ResourceDictionary Source="/QuickTranslate.App;component/Themes/Generic.xaml"/>
     </Window.Resources>
     <Border x:Name="RootBorder"
-            Background="#FFFDFDFD"
+            Background="#FFFFFFFF"
             CornerRadius="12"
             Padding="20"
             SnapsToDevicePixels="True">
@@ -50,7 +50,7 @@
                         <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
                     <Border Grid.Column="0"
-                            Background="#EEF2FF"
+                            Background="#E8F2FF"
                             CornerRadius="10"
                             Width="56" Height="56"
                             Margin="0 0 14 0"
@@ -58,7 +58,7 @@
                         <TextBlock Text="QT"
                                    FontSize="24"
                                    FontWeight="Bold"
-                                   Foreground="#4338CA"
+                                   Foreground="#006DE5"
                                    HorizontalAlignment="Center"
                                    VerticalAlignment="Center"/>
                     </Border>
@@ -66,10 +66,10 @@
                         <TextBlock Text="QuickTranslate"
                                    FontSize="22"
                                    FontWeight="Bold"
-                                   Foreground="#111827"/>
+                                   Foreground="#1D1D1F"/>
                         <TextBlock Text="Windows 快速划词翻译工具 · 指哪译哪"
                                    FontSize="12"
-                                   Foreground="#6B7280"
+                                   Foreground="#636368"
                                    Margin="0 2 0 0"/>
                     </StackPanel>
                 </Grid>
@@ -78,27 +78,27 @@
                 <StackPanel Grid.Row="1" Margin="4 0 0 10">
                     <TextBlock x:Name="VersionLabel"
                                FontSize="13"
-                               Foreground="#374151"
+                               Foreground="#323235"
                                FontWeight="SemiBold"
                                Margin="0 0 0 3"/>
                     <TextBlock x:Name="BuildLabel"
                                FontSize="11"
-                               Foreground="#6B7280"
+                               Foreground="#636368"
                                Margin="0 0 0 3"/>
                     <TextBlock x:Name="CopyrightLabel"
                                FontSize="11"
-                               Foreground="#6B7280"/>
+                               Foreground="#636368"/>
                 </StackPanel>
 
                 <!-- ── Product pitch ── -->
                 <Border Grid.Row="2"
-                        Background="#F9FAFB"
+                        Background="#F5F5F7"
                         CornerRadius="8"
                         Padding="12 10"
                         Margin="0 0 0 12">
                     <TextBlock TextWrapping="Wrap"
                                FontSize="12"
-                               Foreground="#374151"
+                               Foreground="#323235"
                                LineHeight="18">
                         <Run>把鼠标停在目标文字上，按下快捷键，</Run>
                         <Run FontWeight="SemiBold">无需选中、复制、切换窗口</Run>
@@ -117,18 +117,18 @@
                     </Grid.ColumnDefinitions>
                     <!-- Alt + 1 -->
                     <Border Grid.Column="0"
-                            Background="#EFF6FF"
+                            Background="#E8F2FF"
                             CornerRadius="8"
                             Padding="10 10">
                         <StackPanel>
                             <TextBlock Text="单词翻译"
                                        FontSize="11"
-                                       Foreground="#1E40AF"
+                                       Foreground="#006DE5"
                                        FontWeight="SemiBold"
                                        Margin="0 0 0 4"/>
                             <TextBlock Text="Alt + 1"
                                        FontSize="18"
-                                       Foreground="#1E3A8A"
+                                       Foreground="#004DAE"
                                        FontWeight="Bold"/>
                             <TextBlock Text="词义 + 音标"
                                        FontSize="10"
@@ -159,22 +159,22 @@
                     </Border>
                     <!-- Esc -->
                     <Border Grid.Column="4"
-                            Background="#F3F4F6"
+                            Background="#F2F2F7"
                             CornerRadius="8"
                             Padding="10 10">
                         <StackPanel>
                             <TextBlock Text="取消操作"
                                        FontSize="11"
-                                       Foreground="#374151"
+                                       Foreground="#323235"
                                        FontWeight="SemiBold"
                                        Margin="0 0 0 4"/>
                             <TextBlock Text="Esc"
                                        FontSize="18"
-                                       Foreground="#111827"
+                                       Foreground="#1D1D1F"
                                        FontWeight="Bold"/>
                             <TextBlock Text="关闭所有浮窗"
                                        FontSize="10"
-                                       Foreground="#6B7280"
+                                       Foreground="#636368"
                                        Margin="0 4 0 0"/>
                         </StackPanel>
                     </Border>
@@ -185,13 +185,13 @@
                     <TextBlock Text="能力概览"
                                FontSize="11"
                                FontWeight="SemiBold"
-                               Foreground="#111827"
+                               Foreground="#1D1D1F"
                                Margin="0 0 0 4"/>
                     <ItemsControl FontSize="11" Foreground="#4B5563">
                         <ItemsControl.Items>
                             <TextBlock Text="• 本地 PP-OCRv6 识别（det → cls → rec → CTC 解码），模型 ONNX Runtime CPU 常驻预热"/>
                             <TextBlock Text="• 多级翻译路由：内存 LRU → SQLite L2 → ECDICT 本地词典 → 在线大模型"/>
-                            <TextBlock Text="• 翻译引擎可切换：OpenAI 兼容端点（SSE 流式）/ Qwen-MT，保存即生效"/>
+                            <TextBlock Text="• OpenAI 兼容翻译，支持获取模型、调节推理强度和流式显示"/>
                             <TextBlock Text="• PerMonitorV2 高 DPI / 多显示器适配；弹窗绝不抢占当前应用焦点"/>
                             <TextBlock Text="• 新热键立即取消旧任务（OperationId + Cancellation），旧结果绝不覆盖新结果"/>
                         </ItemsControl.Items>
@@ -202,7 +202,7 @@
                     <TextBlock Text="隐私承诺"
                                FontSize="11"
                                FontWeight="SemiBold"
-                               Foreground="#111827"
+                               Foreground="#1D1D1F"
                                Margin="0 0 0 4"/>
                     <ItemsControl FontSize="11" Foreground="#4B5563">
                         <ItemsControl.Items>

@@ -20,7 +20,7 @@ public class ApiReliabilityTests
         "{\"CustomLlmBaseUrl\":\"https://example.test/v1\",\"CustomLlmModel\":\"model\"" + extra + "}")!;
 
     private static void BindApiKey(AppSettings settings, string key)
-        => settings.SetResolvedApiKey(key, settings.TranslationProvider,
+        => settings.SetResolvedApiKey(key,
             ChatCompletionsEndpoint.Normalize(settings.CustomLlmBaseUrl));
 
     private static CustomOpenAiTranslationProvider Provider(AppSettings settings,
@@ -70,6 +70,128 @@ public class ApiReliabilityTests
     [InlineData("")]
     public void Endpoint_RejectsUnsafeOrInvalidAddress(string input)
         => Assert.ThrowsAny<ArgumentException>(() => CustomOpenAiTranslationProvider.BuildChatCompletionsUrl(input));
+
+    [Fact]
+    public void Reasoning_RoundTripsAndInvalidatesCache()
+    {
+        var settings = Settings();
+        string Key(AppSettings value) => TranslationCacheKey.BuildForRequest("hello", "zh", TranslationMode.Block, value, "test");
+        var original = Key(settings);
+        var revision = settings.TranslationSettingsRevision;
+        Assert.Equal(ReasoningEffort.Default, settings.CustomLlmReasoningEffort);
+        settings.CustomLlmReasoningEffort = ReasoningEffort.Low;
+        Assert.True(settings.TranslationSettingsRevision > revision);
+        Assert.NotEqual(original, Key(settings));
+        var target = new AppSettings();
+        target.ApplyFrom(JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(settings))!);
+        Assert.Equal(ReasoningEffort.Low, target.CaptureTranslationSettings().ReasoningEffort);
+        Assert.Equal(Key(settings), Key(target));
+        target.CustomLlmReasoningEffort = ReasoningEffort.High;
+        Assert.NotEqual(Key(settings), Key(target));
+    }
+
+    [Fact]
+    public async Task InactiveLegacyEndpoint_RequiresConfirmationBeforeTranslation()
+    {
+        var settings = Settings();
+        settings.PendingEndpointConfirmation = true;
+        settings.CustomLlmRequireApiKey = false;
+        using var provider = Provider(settings, (_, _) => throw new InvalidOperationException());
+        var error = await Assert.ThrowsAsync<TranslationException>(() => Collect(provider));
+        Assert.Equal(TranslationErrorCode.ConfigurationRequired, error.ErrorCode);
+    }
+
+    [Theory]
+    [InlineData(ReasoningEffort.Default, null, true)]
+    [InlineData(ReasoningEffort.None, "none", true)]
+    [InlineData(ReasoningEffort.Minimal, "minimal", false)]
+    [InlineData(ReasoningEffort.Low, "low", false)]
+    [InlineData(ReasoningEffort.Medium, "medium", false)]
+    [InlineData(ReasoningEffort.High, "high", false)]
+    [InlineData(ReasoningEffort.XHigh, "xhigh", false)]
+    [InlineData(ReasoningEffort.Max, "max", false)]
+    public async Task ProbeAndTranslation_UseSameEffort(ReasoningEffort effort, string? expected, bool temperature)
+    {
+        var settings = Settings();
+        settings.CustomLlmReasoningEffort = effort;
+        BindApiKey(settings, Secret);
+        using var provider = Provider(settings, async (request, ct) =>
+        {
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            Assert.Equal(temperature, payload.RootElement.TryGetProperty("temperature", out _));
+            Assert.Equal(expected != null, payload.RootElement.TryGetProperty("reasoning_effort", out var value));
+            if (expected != null) Assert.Equal(expected, value.GetString());
+            return Json();
+        });
+        Assert.Single(await Collect(provider));
+        Assert.True((await provider.TestConnectionAsync(settings.CustomLlmBaseUrl, "model", Secret)).Success);
+    }
+
+    [Theory]
+    [InlineData("https://example.test/proxy/v1/chat/completions/?route=1", "https://example.test/proxy/v1/models?route=1", true)]
+    [InlineData("localhost:11434/v1/", "http://localhost:11434/v1/models", false)]
+    public async Task ListModels_UsesCurrentEndpointAndAuthWithoutModelOrSource(string address, string url, bool auth)
+    {
+        using var provider = Provider(new AppSettings(), (request, _) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal(url, request.RequestUri!.AbsoluteUri);
+            Assert.Null(request.Content);
+            Assert.Equal(auth ? "Bearer " + Secret : null, request.Headers.Authorization?.ToString());
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"data":[{"id":"b"},{"id":" a "},{"id":"b"},{"id":42},null,{"id":""}]}""")
+            });
+        });
+        var models = await provider.ListModelsAsync(address, "Bearer " + Secret, auth);
+        Assert.Equal(["a", "b"], models);
+    }
+
+    [Theory]
+    [InlineData(401, TranslationErrorCode.AuthFailed)]
+    [InlineData(429, TranslationErrorCode.Throttled)]
+    [InlineData(404, TranslationErrorCode.Unknown)]
+    [InlineData(200, TranslationErrorCode.InvalidResponse)]
+    public async Task ListModels_DoesNotExposeErrors(int status, TranslationErrorCode expected)
+    {
+        using var provider = Provider(Settings(), (_, _) => Task.FromResult(new HttpResponseMessage((HttpStatusCode)status)
+        {
+            Content = new StringContent(Secret)
+        }));
+        var error = await Assert.ThrowsAsync<TranslationException>(() => provider.ListModelsAsync("https://example.test", Secret, true));
+        Assert.Equal(expected, error.ErrorCode);
+        Assert.DoesNotContain(Secret, error.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ListModels_DistinguishesCallerCancellationFromTimeout(bool cancel)
+    {
+        using var caller = new CancellationTokenSource();
+        using var provider = Provider(Settings(), async (_, ct) =>
+        {
+            if (cancel) caller.Cancel();
+            await Task.Delay(Timeout.Infinite, ct);
+            return Json();
+        }, TimeSpan.FromMilliseconds(100));
+
+        Task Fetch() => provider.ListModelsAsync("https://example.test/v1", Secret, true, caller.Token);
+        if (cancel)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(Fetch);
+        else
+            Assert.Equal(TranslationErrorCode.Timeout, (await Assert.ThrowsAsync<TranslationException>(Fetch)).ErrorCode);
+    }
+
+    [Theory]
+    [InlineData("http://localhost:11434/v1", "key")]
+    [InlineData("https://example.test/v1", "")]
+    public async Task ListModels_RejectsUnsafeAuthBeforeSending(string url, string key)
+    {
+        using var provider = Provider(Settings(), (_, _) => throw new InvalidOperationException());
+        var error = await Assert.ThrowsAsync<TranslationException>(() => provider.ListModelsAsync(url, key, true));
+        Assert.Equal(TranslationErrorCode.ConfigurationRequired, error.ErrorCode);
+    }
 
     [Fact]
     public async Task AnonymousMode_OmitsExistingGlobalKey_AndSendsConfiguredPayload()
@@ -322,21 +444,6 @@ public class ApiReliabilityTests
         var error = await Assert.ThrowsAsync<TranslationException>(() => Collect(provider));
         Assert.Equal(TranslationErrorCode.InvalidResponse, error.ErrorCode);
         Assert.True(stream.BytesRead < 300_000);
-        Assert.True(stream.Disposed);
-    }
-
-    [Fact]
-    public async Task QwenBodyStall_UsesSharedFullRequestTimeout()
-    {
-        var stream = new StallStream("");
-        var http = new HttpClient(new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-        { Content = new StreamContent(stream) })));
-        var provider = new QwenMtTranslationProvider(http, Options.Create(new QwenMtOptions
-        { ApiKey = Secret, Timeout = TimeSpan.FromMilliseconds(30) }), NullLogger<QwenMtTranslationProvider>.Instance);
-        using var external = new CancellationTokenSource(TimeSpan.FromMilliseconds(400));
-        var error = await Assert.ThrowsAsync<TranslationException>(async () =>
-        { await foreach (var _ in provider.TranslateAsync(Request, external.Token)) { } });
-        Assert.Equal(TranslationErrorCode.Timeout, error.ErrorCode);
         Assert.True(stream.Disposed);
     }
 

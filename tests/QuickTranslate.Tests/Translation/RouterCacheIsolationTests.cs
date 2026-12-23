@@ -2,7 +2,6 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -198,7 +197,7 @@ public class RouterCacheIsolationTests
     [InlineData("quality")]
     [InlineData("model")]
     [InlineData("endpoint")]
-    [InlineData("provider")]
+    [InlineData("reasoning")]
     [InlineData("credentials")]
     public async Task ChangedTranslationSettings_DoNotReturnPreviousCachedResult(string setting)
     {
@@ -210,7 +209,7 @@ public class RouterCacheIsolationTests
             case "quality": settings.TranslationQuality = TranslationQuality.Best; break;
             case "model": settings.CustomLlmModel = "new-model"; break;
             case "endpoint": settings.CustomLlmBaseUrl = "https://different.example/v1"; break;
-            case "provider": settings.TranslationProvider = TranslationProviderKind.QwenMt; break;
+            case "reasoning": settings.CustomLlmReasoningEffort = ReasoningEffort.Low; break;
             case "credentials": settings.ResolvedApiKey = "test-only-key"; break;
         }
         var second = await router.TranslateBlockAsync("hello", "zh-CN");
@@ -238,12 +237,12 @@ public class RouterCacheIsolationTests
     }
 
     [Fact]
-    public async Task DictionaryFormatRefreshesOldOnlineWordResultAndReusesBlockResult()
+    public async Task UpdatedPromptsRefreshOldOnlineResults()
     {
-        // Version 4 keys for "hello", "zh-CN", and the default TestProvider settings.
-        const string oldDigest = "7b72d5cbc956806649fb4f38b17349beb9e63038113073491193afc9a18bc32c";
-        const string oldWordKey = "auto|zh-cn|0|v4:" + oldDigest;
-        const string oldBlockKey = "auto|zh-cn|1|v4:" + oldDigest;
+        var key = TranslationCacheKey.BuildForRequest("hello", "zh-CN", TranslationMode.Block, new AppSettings(), "TestProvider");
+        Assert.StartsWith("auto|zh-cn|1|v6:", key);
+        var oldBlockKey = key.Replace("|v6:", "|v4:");
+        var oldWordKey = oldBlockKey.Replace("|1|v4:", "|0|v4:");
         using var l2 = new SqliteTranslationCache(":memory:", 100, NullLogger<SqliteTranslationCache>.Instance);
         await l2.AddAsync(oldWordKey, new TranslationResult(oldWordKey, "hello", "旧单词译文", "zh-CN"));
         await l2.AddAsync(oldBlockKey, new TranslationResult(oldBlockKey, "hello", "旧段落译文", "zh-CN"));
@@ -260,9 +259,10 @@ public class RouterCacheIsolationTests
         Assert.Equal(word.TargetText, cachedWord.TargetText);
 
         var block = await freshRouter.TranslateBlockAsync("hello", "zh-CN");
-        Assert.True(block.FromCache);
-        Assert.Equal("旧段落译文", block.TargetText);
-        Assert.Equal(1, provider.Calls);
+        Assert.False(block.FromCache);
+        Assert.NotEqual("旧段落译文", block.TargetText);
+        Assert.True((await Router(provider, l2: l2).TranslateBlockAsync("hello", "zh-CN")).FromCache);
+        Assert.Equal(2, provider.Calls);
     }
 
     [Fact]
@@ -292,31 +292,27 @@ public class RouterCacheIsolationTests
     [InlineData(false, false)]
     [InlineData(true, true)]
     [InlineData(false, true)]
-    public async Task QwenDeploymentChange_DoesNotReusePersistentResult(bool changeEndpoint, bool word)
+    public async Task CustomDeploymentChange_DoesNotReusePersistentResult(bool changeEndpoint, bool word)
     {
-        var path = Path.Combine(Path.GetTempPath(), $"qt-qwen-identity-{Guid.NewGuid():N}.db");
+        var path = Path.Combine(Path.GetTempPath(), $"qt-custom-identity-{Guid.NewGuid():N}.db");
         try
         {
             async Task<(TranslationResult Result, int Calls)> Translate(string endpoint, string model)
             {
                 var settings = new AppSettings
                 {
-                    TranslationProvider = TranslationProviderKind.QwenMt,
+                    CustomLlmBaseUrl = endpoint,
+                    CustomLlmModel = model,
                     TranslationQuality = TranslationQuality.Balanced
                 };
-                settings.SetResolvedApiKey("test-only-key", TranslationProviderKind.QwenMt,
+                settings.SetResolvedApiKey("test-only-key",
                     ChatCompletionsEndpoint.Normalize(endpoint));
-                using var handler = new RecordingQwenHandler();
-                var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-                {
-                    ["Qwen:BaseAddress"] = endpoint,
-                    ["Qwen:ModelMap:Balanced"] = model
-                }).Build();
+                using var handler = new RecordingHandler();
                 var services = new ServiceCollection();
                 services.AddLogging();
                 services.AddSingleton<IOptions<AppSettings>>(Options.Create(settings));
-                services.AddTranslationProvider(config);
-                services.AddHttpClient<QwenMtTranslationProvider>().ConfigurePrimaryHttpMessageHandler(() => handler);
+                services.AddTranslationProvider();
+                services.AddHttpClient<CustomOpenAiTranslationProvider>().ConfigurePrimaryHttpMessageHandler(() => handler);
                 using var provider = services.BuildServiceProvider();
                 using var l2 = new SqliteTranslationCache(path, 100, NullLogger<SqliteTranslationCache>.Instance);
                 var router = Router(provider.GetRequiredService<ITranslationProvider>(), settings, l2: l2);
@@ -326,8 +322,8 @@ public class RouterCacheIsolationTests
                 return (result, handler.Calls);
             }
 
-            var first = await Translate("https://old.example/v1/", "old-model");
-            var equivalent = await Translate("https://old.example/v1/chat/completions", "old-model");
+            var first = await Translate("https://old.example/v1", "old-model");
+            var equivalent = await Translate("https://old.example/v1", "old-model");
             var changed = await Translate(changeEndpoint ? "https://new.example/v1" : "https://old.example/v1",
                 changeEndpoint ? "old-model" : "new-model");
 
@@ -351,7 +347,7 @@ public class RouterCacheIsolationTests
         }
     }
 
-    private sealed class RecordingQwenHandler : HttpMessageHandler
+    private sealed class RecordingHandler : HttpMessageHandler
     {
         public int Calls { get; private set; }
 

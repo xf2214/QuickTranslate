@@ -33,10 +33,11 @@ internal static class PopupChrome
     /// <summary>流式出字期间的尾随光标字符。</summary>
     public const string StreamingCursor = "▍";
 
-    public static readonly SolidColorBrush PrimaryText = Frozen(0xFF14233B);
-    public static readonly SolidColorBrush SecondaryText = Frozen(0xFF475B75);
-    public static readonly SolidColorBrush AccentBlue = Frozen(0xFF245DC1);
+    public static readonly SolidColorBrush PrimaryText = Frozen(0xFF1D1D1F);
+    public static readonly SolidColorBrush SecondaryText = Frozen(0xFF636368);
+    public static readonly SolidColorBrush AccentBlue = Frozen(0xFF006DE5);
     public static readonly SolidColorBrush SuccessGreen = Frozen(0xFF177653);
+    private static readonly SolidColorBrush SuccessBackground = Frozen(0xFFE1F6EA);
     public static readonly SolidColorBrush DangerRed = Frozen(0xFFB42334);
 
     private static SolidColorBrush Frozen(uint argb)
@@ -52,19 +53,17 @@ internal static class PopupChrome
     /// WHY：按钮仍由各窗口 XAML 声明（保留 x:Name 与事件绑定），这里只换样式与内容，
     /// 避免动态构建可视树破坏测试中脱离 App 资源实例化窗口的惯例。
     /// </summary>
-    public static void ApplyFooterMode(Button speak, Button copy, Button close, bool detailed)
+    public static void ApplyFooterMode(Button speak, Button copy, bool detailed)
     {
         if (detailed)
         {
-            SetButton(speak, "PopupActionButton", "朗读", iconGlyph: null);
+            SetButton(speak, "TranslationAction", "朗读", iconGlyph: null);
             SetButton(copy, "PopupCopyButton", "复制", iconGlyph: null);
-            SetButton(close, "PopupDismissButton", "关闭", iconGlyph: null);
         }
         else
         {
             SetButton(speak, "PopupIconActionButton", null, GlyphSpeaker);
             SetButton(copy, "PopupIconCopyButton", null, GlyphCopy);
-            SetButton(close, "PopupIconActionButton", null, GlyphClose);
         }
     }
 
@@ -109,10 +108,12 @@ internal static class PopupChrome
 
         if (copied)
         {
+            copy.Background = SuccessBackground;
             copy.Foreground = SuccessGreen;
         }
         else
         {
+            copy.ClearValue(Control.BackgroundProperty);
             copy.ClearValue(Control.ForegroundProperty);
         }
     }

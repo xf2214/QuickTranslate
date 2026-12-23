@@ -279,6 +279,12 @@ public class WordInteractionCoordinator : IInteractionCoordinator
                 }
             }
 
+            if (sel.NoTextFound && _settings.Value.EnableSelectedTextProbe && _selectedTextProbe != null)
+            {
+                var fallback = await TryProbeWordAsync(newSlot, cursor, atPoint: true).ConfigureAwait(false);
+                if (IsStaleOrCanceled(newSlot)) return;
+                if (fallback != null) sel = fallback;
+            }
             if (sel.NoTextFound)
             {
                 ShowFailure(newSlot, mid, captureRegion, dpiX, dpiY,
@@ -347,13 +353,16 @@ public class WordInteractionCoordinator : IInteractionCoordinator
         });
     }
 
-    private async Task<SelectionResult?> TryProbeWordAsync(OperationSlot slot, PhysicalPoint cursor)
+    private async Task<SelectionResult?> TryProbeWordAsync(OperationSlot slot, PhysicalPoint cursor, bool atPoint = false)
     {
         if (!_settings.Value.EnableSelectedTextProbe || _selectedTextProbe is null) return null;
         try
         {
-            var result = await _selectedTextProbe.ProbeAsync(cursor, slot.Token).ConfigureAwait(false);
+            var result = atPoint
+                ? await _selectedTextProbe.ProbeWordAtPointAsync(cursor, slot.Token).ConfigureAwait(false)
+                : await _selectedTextProbe.ProbeAsync(cursor, slot.Token).ConfigureAwait(false);
             if (result is null) return null;
+            if (atPoint && (result.LineRects.Count != 1 || !result.LineRects[0].Contains(cursor))) return null;
             var text = SelectedTextProbePolicy.Normalize(result.Text);
             if (!SelectedTextProbePolicy.IsAdoptable(text, SelectedTextProbePolicy.WordModeMaxChars)) return null;
             // 空间相关性校验：文档残留的旧选区远离光标时拒绝采纳，回退 OCR 指向用户正指的词

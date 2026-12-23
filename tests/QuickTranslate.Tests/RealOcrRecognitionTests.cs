@@ -82,6 +82,50 @@ public class RealOcrRecognitionTests
         return new PaddleOcrV6Engine(settings, stubApp, logger, isPlausibleWord);
     }
 
+    [Fact]
+    public void BatchInputKeepsIdenticalPixelsAndBlackPaddingAcrossWidths()
+    {
+        using var line = new Bitmap(53, 48, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(line)) g.Clear(Color.FromArgb(151, 63, 23));
+        var narrow = new float[3 * 48 * 64];
+        var wide = new float[3 * 48 * 128];
+        Array.Fill(wide, float.NaN);
+        PaddleOcrV6Engine.PreprocessRec(line, narrow, 64);
+        PaddleOcrV6Engine.PreprocessRec(line, wide, 128);
+        for (int row = 0; row < 3 * 48; row++)
+        {
+            Assert.True(narrow.AsSpan(row * 64, 64).SequenceEqual(wide.AsSpan(row * 128, 64)));
+            Assert.False(wide.AsSpan(row * 128 + 56, 72).ContainsAnyExcept(-1f));
+        }
+        Assert.Equal((151 / 255f - 0.5f) / 0.5f, wide[12]);
+        Assert.Equal((23 / 255f - 0.5f) / 0.5f, wide[2 * 48 * 128 + 12]);
+    }
+
+    [Fact]
+    public async Task WarmUpRunsOnceAndCancelledInferenceDoesNotPoisonNextRequest()
+    {
+        if (!ModelsPresent) return;
+        using var engine = CreateEngine();
+        await engine.WarmUpAsync();
+        await engine.WarmUpAsync();
+        Assert.Equal(1, engine.CpuWarmupCount);
+        using var frame = new ScreenFrame(new Bitmap(1200, 720, PixelFormat.Format32bppArgb),
+            new PhysicalRect(0, 0, 1200, 720), MonitorId.Empty);
+        using (var g = Graphics.FromImage(frame.Bitmap))
+        using (var font = new Font("Segoe UI", 22, GraphicsUnit.Pixel))
+        {
+            g.Clear(Color.White);
+            g.DrawString("Screen sample", font, Brushes.Black, 30, 40);
+        }
+        using var cts = new CancellationTokenSource();
+        cts.CancelAfter(8);
+        var error = await Assert.ThrowsAsync<QuickTranslate.Core.Ocr.OcrException>(
+            () => engine.RecognizeAsync(frame, cts.Token));
+        Assert.Equal(QuickTranslate.Core.Ocr.OcrErrorCode.Cancelled, error.ErrorCode);
+        var next = await engine.RecognizeAsync(frame);
+        Assert.Contains(next.Lines, line => line.Text.Contains("Screen", StringComparison.OrdinalIgnoreCase));
+    }
+
     [Theory]
     [InlineData(12, 72, 40)]
     [InlineData(16, 82, 43)]

@@ -18,6 +18,13 @@ internal class FakeSelectedTextProbe : ISelectedTextProbe
     public SelectedTextProbeResult? ResultToReturn { get; set; }
     public Func<PhysicalPoint, CancellationToken, Task<SelectedTextProbeResult?>>? ProbeFunc { get; set; }
     public int ProbeCount { get; private set; }
+    public SelectedTextProbeResult? PointResult { get; set; }
+    public int PointCalls { get; private set; }
+    public Task<SelectedTextProbeResult?> ProbeWordAtPointAsync(PhysicalPoint cursor, CancellationToken ct)
+    {
+        PointCalls++;
+        return Task.FromResult(PointResult);
+    }
     public Exception? ExceptionToThrow { get; set; }
 
     public Task<SelectedTextProbeResult?> ProbeAsync(PhysicalPoint cursor, CancellationToken ct)
@@ -55,6 +62,33 @@ internal class CapturingTranslationRouter : ITranslationRouter
 
 public class SelectedTextProbePipelineTests
 {
+    [Fact]
+    public async Task TimedOutNativeProbeDoesNotStackWorkersOrBlockOtherWindows()
+    {
+        var probe = new QuickTranslate.Platform.Automation.UiAutomationSelectedTextProbe();
+        using var release = new ManualResetEventSlim();
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        try
+        {
+            Assert.Null(await probe.ProbeWindowAsync(1, false, () =>
+            {
+                release.Wait(TimeSpan.FromSeconds(5));
+                finished.TrySetResult();
+                return null;
+            }, default));
+            await probe.ProbeWindowAsync(1, false, () => { calls++; return null; }, default);
+            Assert.Equal(0, calls);
+            await probe.ProbeWindowAsync(2, false, () => { calls++; return null; }, default);
+            Assert.Equal(1, calls);
+        }
+        finally
+        {
+            release.Set();
+            await finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
     private static WordInteractionCoordinator CreateWordCoordinator(
         IOptions<AppSettings> settings,
         ISelectedTextProbe? probe,
@@ -144,6 +178,32 @@ public class SelectedTextProbePipelineTests
     }
 
     [Fact]
+    public async Task NativeWordOnlyRescuesTwoOcrMisses()
+    {
+        var bounds = new PhysicalRect(78, 92, 54, 18);
+        var probe = new FakeSelectedTextProbe
+        {
+            PointResult = new("sample", [bounds], bounds, SelectedTextSource.UiAutomation)
+        };
+        var coord = CreateWordCoordinator(Options.Create(new AppSettings()), probe,
+            out _, out var broker, out _, out _, out var capture, out var ocr, out var selector,
+            out _, out _, out var translator);
+        var region = new PhysicalRect(0, 0, 720, 320);
+        capture.CaptureAroundFunc = (_, _) => FakeScreenCapture.CreateFrame(region, MonitorId.Empty);
+        ocr.RecognizeTcs.SetResult(FakeOcrEngine.CreateResult(region));
+        selector.SelectFunc = (_, _, _) => new(null, null, PhysicalRect.Empty, SelectionKind.Word, null, Guid.Empty, true);
+        broker.RaiseHotkeyFired(HotkeyEventType.Word);
+        try
+        {
+            for (int i = 0; i < 200 && translator.LastWordText == null; i++) await Task.Delay(10);
+            Assert.Equal("sample", translator.LastWordText);
+            Assert.Equal(2, ocr.RecognizeCount);
+            Assert.Equal(1, probe.PointCalls);
+        }
+        finally { coord.CancelAll(true); translator.WordTcs.TrySetCanceled(); }
+    }
+
+    [Fact]
     public async Task Word_ProbeReturnsNull_FallsBackToOcr()
     {
         var settings = Options.Create(new AppSettings { TargetLanguage = "zh-CN", EnableSelectedTextProbe = true });
@@ -161,6 +221,7 @@ public class SelectedTextProbePipelineTests
         // 进入 Translating 说明已走 OCR 路径
         Assert.Equal(AppState.Translating, coord.State);
         Assert.Equal(1, ocr.RecognizeCount);
+        Assert.Equal(0, probe.PointCalls);
 
         translator.WordTcs.SetResult(new TranslationResult("hello", "hello", "译文", "zh-CN", false, false, false));
         await Task.Delay(400);

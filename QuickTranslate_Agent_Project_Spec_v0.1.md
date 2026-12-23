@@ -20,7 +20,7 @@ last_updated: 2026-08-10
 | 版本     | v0.1 / V1 设计基线                                   |
 | 目标平台 | Windows 10/11 x64，优先 Windows 11                   |
 | 核心技术 | C# / .NET 10 / WPF / Win32 / PP-OCRv6 / ONNX Runtime |
-| 翻译策略 | 本地词典与缓存优先；Qwen-MT Lite/Flash 在线翻译      |
+| 翻译策略 | 本地词典与缓存优先；OpenAI 兼容接口 在线翻译      |
 | 文档日期 | 2026-08-10                                           |
 | 核心原则 | 单进程、事件驱动、OCR 本地、无主窗口、低常驻开销     |
 
@@ -125,7 +125,7 @@ QuickTranslate 是一个常驻 Windows 后台的快速翻译工具。它不依�
 >
 > ↓
 >
-> 调用 Qwen-MT Lite/Flash，优先 Streaming
+> 调用 OpenAI 兼容接口，优先 Streaming
 >
 > ↓
 >
@@ -153,7 +153,7 @@ QuickTranslate 是一个常驻 Windows 后台的快速翻译工具。它不依�
 | 截图     | 按需截取鼠标周围区域，不持续轮询、不持续 OCR。         |
 | OCR      | PP-OCRv6 Small，本地 ONNX Runtime 推理。               |
 | 选择     | WordSelector + BlockSelector + 屏幕 Overlay。          |
-| 翻译     | 本地缓存/词典 + Qwen-MT Provider；Block 支持流式结果。 |
+| 翻译     | 本地缓存/词典 + OpenAI 兼容 Provider；Block 支持流式结果。 |
 | UI       | Word Popup、Block Popup、Settings、Tray Menu。         |
 | 安全     | 截图不落盘；API Key 安全存储；默认日志不记录原文。     |
 | 质量     | 多显示器、DPI、取消/竞态、错误处理必须覆盖。           |
@@ -246,7 +246,7 @@ QuickTranslate 是一个常驻 Windows 后台的快速翻译工具。它不依�
 >
 > │ ▼ ▼ │
 >
-> │ Local Dictionary Qwen-MT Provider │
+> │ Local Dictionary OpenAI 兼容 Provider │
 >
 > │ └─────────┬──────────┘ │
 >
@@ -514,7 +514,7 @@ BlockSelector 的职责是从 OCR 行结果中找出“鼠标所在正文块”�
 >
 > ↓ miss or ambiguity needs context
 >
-> Qwen-MT Lite (text = word, context = OCR line)
+> OpenAI 兼容接口 (text = word, context = OCR line)
 >
 > ↓
 >
@@ -528,13 +528,13 @@ BlockSelector 的职责是从 OCR 行结果中找出“鼠标所在正文块”�
 >
 > ↓ miss
 >
-> Qwen-MT Lite (Fast default) / Qwen-MT Flash (Balanced)
+> OpenAI 兼容接口（使用当前模型和推理强度）
 >
 > ↓ Streaming
 >
 > BlockPopup
 
-V1 的默认目标是“快速翻译”，因此 Fast 模式优先 Qwen-MT Lite；Settings 可提供 Balanced 选项映射到 Qwen-MT Flash。Provider 名称不必暴露在主交互 UI。
+翻译质量控制提示词和适用时的采样温度。用户可从服务获取模型列表或手动输入模型 ID，独立选择推理强度。详见 [在线翻译接口决策](docs/adr/001-translation-api.md)。
 
 ## 10.2 Provider 抽象
 > public interface ITranslationProvider
@@ -709,7 +709,8 @@ Block 文本 Normalize 仅处理空白、换行和明显 OCR 空格差异；不�
 | Word Hotkey            | Alt+1         | 必须可配置并检测冲突。                       |
 | Block Hotkey           | Alt+2         | 必须可配置并检测冲突。                       |
 | Target Language        | zh-CN         | V1 主路径英语→中文；架构支持扩展。           |
-| Translation Quality    | Fast          | Fast=Lite，Balanced=Flash。                  |
+| Translation Quality    | Balanced      | Balanced、Best 两档，旧版 Fast 按 Balanced 读取。 |
+| Reasoning Effort       | Default       | 服务默认时省略参数，其他档位按服务支持情况选择。 |
 | Start with Windows     | Off           | 用户主动启用后写 HKCU Run 或等效用户级方案。 |
 | Close on outside click | On            | 可配置。                                     |
 | Debug logging          | Off           | 开启前明确说明可能包含技术上下文。           |
@@ -749,7 +750,7 @@ Block 文本 Normalize 仅处理空白、换行和明显 OCR 空格差异；不�
 | AC-06  | P0       | 多显示器 + 125%/150%/200% DPI 下框位置准确。                                           |
 | AC-07  | P0       | 截图不写磁盘；网络请求中不包含图片。                                                   |
 | AC-08  | P0       | API Key 不以明文形式存在于 Settings JSON、日志或源码。                                 |
-| AC-09  | P0       | Qwen-MT 网络失败时程序不崩溃，并给出可理解错误。                                       |
+| AC-09  | P0       | 在线翻译网络失败时程序不崩溃，并给出可理解错误。                                       |
 | AC-10  | P0       | Esc 可从任意 active 状态返回 Idle。                                                    |
 | AC-11  | P1       | Word Cache/Dictionary 命中时不发网络请求。                                             |
 | AC-12  | P1       | Block 翻译流式输出，首段内容到达即可显示。                                             |
@@ -779,7 +780,7 @@ Block 文本 Normalize 仅处理空白、换行和明显 OCR 空格差异；不�
 | M2 - Capture + OCR | IScreenCapture、PP-OCRv6 ONNX Session、预处理/后处理、Warm-up、OcrLayoutResult。 | 能对鼠标附近截图输出文本行、box、confidence 和耗时。 |
 | M3 - Word Mode     | WordBoxResolver、WordSelector、Word Overlay、WordPopup、本地词典/Cache stub。    | 可稳定完成“指向词 → 框词 → 显示本地结果”。           |
 | M4 - Block Mode    | BlockSelector、边界扩大重试、Block Overlay、BlockPopup。                         | 可完成“指向段落 → 框文本块”。                        |
-| M5 - Translation   | ITranslationProvider、Qwen-MT、Streaming、HTTP Keep-Alive、错误码、缓存。        | Word fallback 与 Block 在线翻译闭环完成。            |
+| M5 - Translation   | ITranslationProvider、OpenAI 兼容接口、Streaming、HTTP Keep-Alive、错误码、缓存。        | Word fallback 与 Block 在线翻译闭环完成。            |
 | M6 - Hardening     | 取消竞态、多屏 DPI、性能优化、安全存储、异常恢复。                               | P0 验收项全部通过。                                  |
 | M7 - Packaging     | Release publish、模型资产、开机启动、About/版本、基础 installer/portable 包。    | 可在干净 Windows 测试机安装/运行/卸载。              |
 
@@ -883,7 +884,7 @@ Benchmark 报告必须记录：App commit、模型版本、CPU、内存、Window
 >
 > Abstractions/
 >
-> Qwen/
+> OpenAI/
 >
 > Cache/
 >
@@ -997,7 +998,7 @@ Benchmark 报告必须记录：App commit、模型版本、CPU、内存、Window
 | 截图       | 按快捷键按需截图；V1 GDI 实现，接口预留 WGC/DXGI。             |
 | Word 模式  | WordBoxResolver + WordSelector；本地词典/缓存优先。            |
 | Block 模式 | 几何 Block Growing；先 Overlay，再在线流式翻译。               |
-| MT         | Fast=Qwen-MT Lite；Balanced=Qwen-MT Flash；Provider 可替换。   |
+| MT         | OpenAI 兼容接口，模型可配置，Provider 可替换。   |
 | 常驻       | 无轮询、无持续 OCR，Idle 只保留必要 Session/Cache/HttpClient。 |
 | 隐私       | 截图永不上传；默认日志无正文；密钥安全存储。                   |
 | 并发       | 单 active Operation + CancellationToken + OperationId。        |

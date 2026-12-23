@@ -44,7 +44,7 @@ public class TranslationRouterTests
         ILocalDictionary dict,
         ITranslationProvider provider)
     {
-        var settings = Options.Create(new AppSettings { TranslationQuality = TranslationQuality.Fast });
+        var settings = Options.Create(new AppSettings { TranslationQuality = TranslationQuality.Balanced });
         var logger = NullLogger<DefaultTranslationRouter>.Instance;
         return new DefaultTranslationRouter(cache, dict, provider, settings, logger);
     }
