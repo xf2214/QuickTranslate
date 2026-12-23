@@ -45,6 +45,62 @@ public class PopupFitRegressionTests
         Assert.True(passed);
     }
 
+    [Theory]
+    [InlineData(1, 1, false)]
+    [InlineData(24, 1, false)]
+    [InlineData(24, 1, true)]
+    [InlineData(24, 40, false)]
+    public void CompactSourceCollapse_RestoresTranslationViewport(int sourceLines, int translatedLines, bool streaming)
+    {
+        RunOnSta(() =>
+        {
+            var window = new BlockPopupWindow { Left = -30000, Top = -30000 };
+            try
+            {
+                var source = string.Join("\n", Enumerable.Repeat("An original line.", sourceLines));
+                var text = string.Join("\n", Enumerable.Repeat("这是译文。", translatedLines));
+                window.ApplyDisplayMode(false);
+                window.ResetContent(source);
+                window.UpdateHeader(sourceLines);
+                window.AppendChunk(text);
+                if (!streaming) window.MarkStreamCompleted();
+                void Resize()
+                {
+                    (window.Width, window.Height) = PopupSizeEstimator.EstimateBlockPopupSize(
+                        source, window.DisplayText, 1920, 1080, false, window.IsSourceExpanded);
+                }
+                void Pump() => window.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Resize();
+                window.SourceExpansionChanged += (_, _) => Resize();
+                window.Show();
+                Pump();
+                var scroll = window.TranslationScroll;
+                var label = window.TranslationText;
+                var initial = scroll.ViewportHeight;
+                var offset = scroll.VerticalOffset;
+                for (int i = 0; i < 2; i++)
+                {
+                    window.ToggleSourceExpansion();
+                    Pump();
+                    Assert.True(window.SourceScroll.IsVisible);
+                    window.ToggleSourceExpansion();
+                    Pump();
+                    Assert.False(window.SourceScroll.IsVisible);
+                    Assert.True(label.IsVisible);
+                    Assert.Equal(text, window.DisplayText);
+                    var rendered = string.Concat(label.Inlines.OfType<Run>().Select(run => run.Text));
+                    Assert.Equal(streaming ? text + PopupChrome.StreamingCursor : text, rendered);
+                    Assert.True(scroll.ViewportHeight >= 24, $"height={scroll.ViewportHeight}, initial={initial}");
+                    Assert.Equal(initial, scroll.ViewportHeight);
+                    Assert.Equal(offset, scroll.VerticalOffset);
+                    var y = label.TranslatePoint(new Point(), scroll).Y;
+                    Assert.True(y <= 0 && y + label.ActualHeight >= 24, $"y={y} label={label.ActualHeight}");
+                }
+            }
+            finally { window.Close(); }
+        });
+    }
+
     [Fact]
     public void StreamingTimerFlushesPendingTextOnLiveDispatcher()
     {

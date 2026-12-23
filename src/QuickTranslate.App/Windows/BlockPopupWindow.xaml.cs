@@ -187,6 +187,8 @@ public partial class BlockPopupWindow : Window, IFadeOutHideable, IPhysicalPlace
     private void OnSourceExpansionChanged(object sender, RoutedEventArgs e)
     {
         UpdateSourceSection();
+        // 收起时窗口会同步缩小。先让 Auto 行重新测量原文框，避免沿用展开高度挤掉译文。
+        SourceSection.InvalidateMeasure();
         if (!_resettingSource)
         {
             SourceExpansionChanged?.Invoke(this, EventArgs.Empty);
