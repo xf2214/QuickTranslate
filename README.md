@@ -41,7 +41,7 @@
 
 远程或需鉴权的服务须使用 HTTPS。 [接入说明](docs/ocr-models-and-custom-llm.md)
 
-从旧版升级到 v1.3 时，需要为已配置的翻译服务重新输入一次旧版保存的 API Key。 [发布说明](https://github.com/xf2214/QuickTranslate/releases/tag/v1.3.0)
+从旧版升级到 v1.3 时，需要为已配置的翻译服务重新输入一次旧版保存的 API Key。
 
 ## 默认快捷键
 

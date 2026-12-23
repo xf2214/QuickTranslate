@@ -41,7 +41,7 @@ If you used another translation service in a previous version, review and save t
 
 Remote and authenticated services require HTTPS. [Provider setup guide](docs/ocr-models-and-custom-llm.md)
 
-When upgrading to v1.3 from an earlier release, re-enter the API keys saved by the previous version. [Release notes](https://github.com/xf2214/QuickTranslate/releases/tag/v1.3.0)
+When upgrading to v1.3 from an earlier release, re-enter the API keys saved by the previous version.
 
 ## Default shortcuts
 
